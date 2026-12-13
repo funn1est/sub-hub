@@ -157,8 +157,14 @@ fn timeout_signal(remaining_millis: u64) -> AbortSignal {
 }
 
 fn map_fetch_error(error: &worker::Error) -> RemoteFetchError {
-    let text = error.to_string();
-    if is_timeout_or_abort_text(&text) {
+    let timeout = match error {
+        worker::Error::UnknownJsError { name, message, .. } => {
+            is_timeout_or_abort(name.as_deref(), message)
+        }
+        worker::Error::JsError(message) => is_timeout_or_abort(None, message),
+        other => is_timeout_or_abort(None, &other.to_string()),
+    };
+    if timeout {
         RemoteFetchError::Timeout
     } else {
         RemoteFetchError::Failure
@@ -172,6 +178,14 @@ fn header_values(headers: &Headers, name: &str) -> Result<Vec<String>, RemoteFet
         Ok(Some(value)) => Ok(vec![value]),
         Ok(None) => Ok(Vec::new()),
         Err(_) => Err(RemoteFetchError::Failure),
+    }
+}
+
+fn is_timeout_or_abort(name: Option<&str>, message: &str) -> bool {
+    match name {
+        Some("TimeoutError" | "AbortError") => true,
+        Some(_) => false,
+        None => is_timeout_or_abort_text(message),
     }
 }
 
@@ -333,8 +347,26 @@ fn monotonic_millis() -> u64 {
 mod tests {
     use super::{
         ACCESS_TOKEN_BINDING, ApplicationCache, CORS_ORIGINS_BINDING, HostFailure, InvalidBinding,
-        SELF_HOSTS_BINDING, application_from_bindings,
+        SELF_HOSTS_BINDING, application_from_bindings, is_timeout_or_abort,
     };
+
+    #[test]
+    fn fetch_timeout_classification_uses_the_js_error_name() {
+        assert!(is_timeout_or_abort(
+            Some("TimeoutError"),
+            "signal timed out"
+        ));
+        assert!(is_timeout_or_abort(
+            Some("AbortError"),
+            "The user aborted a request."
+        ));
+        assert!(is_timeout_or_abort(None, "The operation was aborted"));
+        assert!(!is_timeout_or_abort(
+            Some("TypeError"),
+            "TimeoutError appears only in the message",
+        ));
+        assert!(!is_timeout_or_abort(Some("Error"), "network down"));
+    }
 
     #[test]
     fn isolate_cache_reuses_one_application_and_keeps_failed_config_closed() {
