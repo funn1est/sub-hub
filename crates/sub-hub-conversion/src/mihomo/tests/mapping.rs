@@ -1,6 +1,6 @@
 use super::rendered_yaml;
 use crate::OutputTarget;
-use crate::subscription_prepare::render_remote_builtin;
+use crate::subscription_prepare::{render_acl4ssr_target, render_remote_builtin};
 
 #[test]
 fn vless_reality_with_spiderx_is_kept() {
@@ -447,4 +447,26 @@ fn yaml_scalars_round_trip_names_and_secrets_that_require_escaping() {
     assert_eq!(actual["proxies"][0]["server"], "example.com");
     assert!(output.as_bytes().ends_with(b"\n"));
     assert!(!output.as_bytes().ends_with(b"\n\n"));
+}
+
+#[test]
+fn group_named_direct_is_internal() {
+    let config = concat!(
+        "[custom]\n",
+        "enable_rule_generator=true\n",
+        "overwrite_original_rules=true\n",
+        "custom_proxy_group=direct`select`.*\n",
+        "ruleset=direct,[]FINAL\n",
+    );
+    let error = render_acl4ssr_target(
+        OutputTarget::Mihomo,
+        "ss://aes-128-gcm:password@example.com:8388#Alpha",
+        config.as_bytes(),
+        &[],
+    )
+    .expect_err("reserved group");
+    assert_eq!(
+        error.keep_pass(),
+        Ok(crate::ConversionRenderError::Internal)
+    );
 }

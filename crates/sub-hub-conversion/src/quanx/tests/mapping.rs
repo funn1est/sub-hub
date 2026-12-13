@@ -359,3 +359,25 @@ fn password_containing_tag_keeps_renamed_health_tag() {
     assert!(text.contains("available = Two, Alpha~u2"));
     assert!(text.contains("url-latency-benchmark = One, Alpha,"));
 }
+
+#[test]
+fn group_named_direct_is_internal() {
+    let config = concat!(
+        "[custom]\n",
+        "enable_rule_generator=true\n",
+        "overwrite_original_rules=true\n",
+        "custom_proxy_group=direct`select`.*\n",
+        "ruleset=direct,[]FINAL\n",
+    );
+    let error = render_acl4ssr_target(
+        OutputTarget::Quanx,
+        "ss://aes-128-gcm:password@example.com:8388#Alpha",
+        config.as_bytes(),
+        &[],
+    )
+    .expect_err("reserved group");
+    assert_eq!(
+        error.keep_pass(),
+        Ok(crate::ConversionRenderError::Internal)
+    );
+}

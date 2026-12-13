@@ -92,12 +92,20 @@ const QUANX_RESERVED_NODE_TAGS: [&str; 3] = ["direct", "reject", "proxy"];
 /// Official sample's uncommented resolvers.
 const QUANX_DNS: &str = "[dns]\nserver=223.5.5.5\nserver=119.29.29.29\n";
 
-fn quanx_group_tag(name: &str) -> Option<&str> {
-    is_safe_field(name).then_some(name)
+fn quanx_group_tag(name: &str) -> Result<&str, AdapterRenderError> {
+    if !is_safe_field(name) {
+        return Err(AdapterRenderError::Internal);
+    }
+    if name != "PROXY" && is_reserved_tag(name, &QUANX_RESERVED_NODE_TAGS) {
+        return Err(AdapterRenderError::Internal);
+    }
+    Ok(name)
 }
 
 fn quanx_node_tag(name: &str) -> Option<&str> {
-    quanx_group_tag(name).filter(|name| !is_reserved_tag(name, &QUANX_RESERVED_NODE_TAGS))
+    is_safe_field(name)
+        .then_some(name)
+        .filter(|name| !is_reserved_tag(name, &QUANX_RESERVED_NODE_TAGS))
 }
 
 fn is_safe_field(value: &str) -> bool {
@@ -453,7 +461,7 @@ fn quanx_unexpanded_tags(
     }
     let mut tags = Vec::new();
     for sub in policy.unexpanded_subscriptions() {
-        if quanx_group_tag(sub.name()).is_none() {
+        if !is_safe_field(sub.name()) {
             return Err(AdapterRenderError::Internal);
         }
         let base = sub.name().replace('.', "-");
@@ -495,13 +503,13 @@ fn render_groups(
 ) -> Result<Vec<String>, AdapterRenderError> {
     let mut lines = Vec::new();
     for group in policy.groups() {
-        let name = quanx_group_tag(group.name()).ok_or(AdapterRenderError::Internal)?;
+        let name = quanx_group_tag(group.name())?;
         let group_url = automatic_url(group.strategy());
         let walked = walk_group_members(
             group.members(),
             "direct",
             "reject",
-            |name| Ok(quanx_group_tag(name).map(str::to_owned)),
+            |name| quanx_group_tag(name).map(|tag| Some(tag.to_owned())),
             valid_nodes,
             |member, token| match (member, group_url) {
                 (PolicyMemberV1::Node(original), Some(url)) => {
@@ -684,13 +692,13 @@ fn join_server_line(fields: &[String], check_url: Option<&str>, tag: &str) -> St
 
 fn render_rules(rules: &[CompiledRuleV1]) -> Result<(Vec<String>, u8), AdapterRenderError> {
     map_compiled_rules(rules, |rule| {
-        let Some(policy) = (match rule.target() {
-            PolicyMemberV1::Direct => Some("direct"),
-            PolicyMemberV1::Reject => Some("reject"),
-            PolicyMemberV1::Group(name) => quanx_group_tag(name),
-            PolicyMemberV1::Node(_) | PolicyMemberV1::UnexpandedAll => None,
-        }) else {
-            return Ok(unspelled(rule));
+        let policy = match rule.target() {
+            PolicyMemberV1::Direct => "direct",
+            PolicyMemberV1::Reject => "reject",
+            PolicyMemberV1::Group(name) => quanx_group_tag(name)?,
+            PolicyMemberV1::Node(_) | PolicyMemberV1::UnexpandedAll => {
+                return Ok(unspelled(rule));
+            }
         };
         let line = match rule.matcher() {
             RuleMatcherV1::Domain(value) if is_safe_field(value) => {

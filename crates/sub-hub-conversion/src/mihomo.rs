@@ -13,9 +13,10 @@ use crate::{
     },
     render::{
         AdapterRenderError, KeptNodes, NodeKeep, RenderedTargetV1, SpelledRule, encode_hex,
-        hysteria2_official_ports, keep_named, map_compiled_rules, reality_public_key_base64,
-        reality_short_id_hex, reject_when_empty, render_fingerprint, render_host_plain,
-        serialize_bounded, shadowsocks_method, shadowsocks_password, walk_group_members,
+        hysteria2_official_ports, is_reserved_tag, keep_named, map_compiled_rules,
+        reality_public_key_base64, reality_short_id_hex, reject_when_empty, render_fingerprint,
+        render_host_plain, serialize_bounded, shadowsocks_method, shadowsocks_password,
+        walk_group_members,
     },
 };
 
@@ -48,14 +49,14 @@ pub(crate) fn render_mihomo_from_policy_v1(
         .collect::<Vec<_>>();
     let mut rules = Vec::new();
     for rule_set in policy.remote_rule_sets() {
-        let target = mihomo_symbol(rule_set.target());
+        let target = mihomo_symbol(rule_set.target())?;
         rules.push(format!("RULE-SET,{},{target}", rule_set.name()));
     }
     let (inline_rules, omitted_url_regex) = map_compiled_rules(policy.rules(), |rule| {
         if matches!(rule.matcher(), RuleMatcherV1::UrlRegex(_)) {
             Ok(SpelledRule::OmitUrlRegex)
         } else {
-            Ok(SpelledRule::Keep(render_clash_rule(rule)))
+            Ok(SpelledRule::Keep(render_clash_rule(rule)?))
         }
     })?;
     rules.extend(inline_rules);
@@ -141,18 +142,30 @@ fn mihomo_node_tag(name: &str) -> Option<&str> {
     }
 }
 
-fn mihomo_symbol(member: &PolicyMemberV1) -> &str {
-    match member {
-        PolicyMemberV1::Direct => "DIRECT",
-        PolicyMemberV1::Reject => "REJECT",
-        PolicyMemberV1::Group(name) | PolicyMemberV1::Node(name) => name,
-        PolicyMemberV1::UnexpandedAll => "",
+fn mihomo_group_tag(name: &str) -> Result<&str, AdapterRenderError> {
+    if name.is_empty()
+        || name.chars().any(|character| character.is_ascii_control())
+        || is_reserved_tag(name, &MIHOMO_RESERVED_NODE_TAGS)
+    {
+        Err(AdapterRenderError::Internal)
+    } else {
+        Ok(name)
     }
 }
 
-fn render_clash_rule(rule: &CompiledRuleV1) -> String {
-    let target = mihomo_symbol(rule.target());
-    match rule.matcher() {
+fn mihomo_symbol(member: &PolicyMemberV1) -> Result<&str, AdapterRenderError> {
+    match member {
+        PolicyMemberV1::Direct => Ok("DIRECT"),
+        PolicyMemberV1::Reject => Ok("REJECT"),
+        PolicyMemberV1::Group(name) => mihomo_group_tag(name),
+        PolicyMemberV1::Node(name) => Ok(name),
+        PolicyMemberV1::UnexpandedAll => Ok(""),
+    }
+}
+
+fn render_clash_rule(rule: &CompiledRuleV1) -> Result<String, AdapterRenderError> {
+    let target = mihomo_symbol(rule.target())?;
+    Ok(match rule.matcher() {
         RuleMatcherV1::Domain(value) => format!("DOMAIN,{value},{target}"),
         RuleMatcherV1::DomainSuffix(value) => format!("DOMAIN-SUFFIX,{value},{target}"),
         RuleMatcherV1::DomainKeyword(value) => format!("DOMAIN-KEYWORD,{value},{target}"),
@@ -172,7 +185,7 @@ fn render_clash_rule(rule: &CompiledRuleV1) -> String {
         RuleMatcherV1::GeoIpCn => format!("GEOIP,CN,{target}"),
         RuleMatcherV1::Match => format!("MATCH,{target}"),
         RuleMatcherV1::UrlRegex(_) => unreachable!(),
-    }
+    })
 }
 
 fn comment_prefix(omitted_url_regex: u8, empty_groups: u8) -> String {
@@ -193,11 +206,12 @@ fn mihomo_group(
     valid_nodes: &[&str],
     provider_names: &[&str],
 ) -> Result<MihomoRenderedGroup, AdapterRenderError> {
+    let name = mihomo_group_tag(group.name())?;
     let walked = walk_group_members(
         group.members(),
         "DIRECT",
         "REJECT",
-        |name| Ok(Some(name.to_owned())),
+        |name| mihomo_group_tag(name).map(|tag| Some(tag.to_owned())),
         valid_nodes,
         |_, token| token,
     )?;
@@ -231,7 +245,7 @@ fn mihomo_group(
         ),
     };
     Ok(MihomoRenderedGroup {
-        name: group.name().to_owned(),
+        name: name.to_owned(),
         kind,
         use_providers: unexpanded.then(|| {
             provider_names
