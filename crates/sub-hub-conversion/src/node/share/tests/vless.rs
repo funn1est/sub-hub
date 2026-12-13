@@ -1,9 +1,7 @@
 use super::{InvalidNodeReason, NodeRejection, UnsupportedCapability, parse_share_uri, rejection};
 use crate::node::{
     Host, NodeNameInput, NodeProtocol,
-    vless::{
-        ClientFingerprint, RealityShortId, TlsOptions, VlessFlow, VlessSecurity, VlessTransport,
-    },
+    vless::{ClientFingerprint, TlsOptions, VlessFlow, VlessSecurity, VlessTransport},
 };
 
 #[test]
@@ -336,8 +334,11 @@ fn vless_dependent_parameters_may_precede_their_discriminators() {
         panic!("expected Reality")
     };
     assert_eq!(options.tls().server_name(), "cdn.example");
-    assert_eq!(options.public_key().byte_len(), 32);
-    assert_eq!(options.short_id().map(RealityShortId::byte_len), Some(1));
+    assert_eq!(options.public_key().as_bytes().len(), 32);
+    assert_eq!(
+        options.short_id().map(|short_id| short_id.as_bytes().len()),
+        Some(1)
+    );
 }
 
 #[test]
@@ -465,8 +466,11 @@ fn vless_reality_credentials_are_validated_and_scoped() {
         &TlsOptions::new("example.com".into(), None, ClientFingerprint::Chrome)
             .expect("valid TLS fixture")
     );
-    assert_eq!(options.public_key().byte_len(), 32);
-    assert_eq!(options.short_id().map(RealityShortId::byte_len), Some(2));
+    assert_eq!(options.public_key().as_bytes().len(), 32);
+    assert_eq!(
+        options.short_id().map(|short_id| short_id.as_bytes().len()),
+        Some(2)
+    );
 
     let grpc = parse_share_uri(&format!(
         "vless://{uuid}@example.com:443?type=grpc&security=reality&sni=cdn.example&alpn=h2&fp=firefox&pbk={pbk}&sid="
@@ -578,7 +582,7 @@ fn vless_reality_short_id_observes_byte_boundaries() {
             panic!("expected Reality")
         };
         assert_eq!(
-            options.short_id().map(RealityShortId::byte_len),
+            options.short_id().map(|short_id| short_id.as_bytes().len()),
             Some(expected_byte_len),
             "fixture: {uri}"
         );

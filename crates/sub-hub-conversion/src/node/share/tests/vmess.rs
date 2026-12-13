@@ -85,6 +85,26 @@ fn vmess_accepts_url_safe_unpadded_base64_and_string_numbers() {
 }
 
 #[test]
+fn vmess_accepts_mixed_standard_and_url_safe_alphabets() {
+    let json =
+        format!(r#"{{"add":"example.com","port":443,"id":"{ID}","net":"ws","path":"/???~~~"}}"#);
+    let standard = STANDARD.encode(json.as_bytes());
+    let first = standard.find(['+', '/']).expect("standard alphabet byte");
+    assert!(standard[first + 1..].contains(['+', '/']));
+    let mut mixed = standard.clone();
+    let url_safe = if standard.as_bytes()[first] == b'+' {
+        "-"
+    } else {
+        "_"
+    };
+    mixed.replace_range(first..=first, url_safe);
+
+    let expected = parse_share_uri(&format!("vmess://{standard}")).expect("standard");
+    let parsed = parse_share_uri(&format!("vmess://{mixed}")).expect("mixed alphabets");
+    assert_eq!(parsed.protocol, expected.protocol);
+}
+
+#[test]
 fn vmess_ws_tls_and_grpc_are_typed() {
     let ws = parse_share_uri(&uri(&format!(
         r#"{{"add":"example.com","port":443,"id":"{ID}","net":"ws","host":"cdn.example","path":"/chat","tls":"tls","sni":"edge.example","alpn":"h2,http/1.1","fp":"firefox","scy":"none"}}"#

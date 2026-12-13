@@ -1,14 +1,13 @@
-use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde::de::{self, Deserializer as _, MapAccess, Visitor};
+use serde::de::{Deserializer as _, MapAccess, Visitor};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::node::{
-    InvalidNodeReason, NodeNameInput, NodeProtocol, NodeRejection, ProxyNodeDraft,
+    Endpoint, Host, InvalidNodeReason, NodeNameInput, NodeProtocol, NodeRejection, ProxyNodeDraft,
     UnsupportedCapability,
-    uri::parse_endpoint,
     vless::{
         ClientFingerprint, VlessTransport,
         share::{
@@ -57,47 +56,44 @@ fn decode_payload(input: &str) -> Result<String, NodeRejection> {
     String::from_utf8(decoded).map_err(|_| invalid())
 }
 
+enum ParsedObject {
+    Map(serde_json::Map<String, Value>),
+    DuplicateKey,
+}
+
 fn parse_object(json: &str) -> Result<serde_json::Map<String, Value>, NodeRejection> {
-    reject_duplicate_keys(json)?;
-    let value: Value =
-        serde_json::from_str(json).map_err(|_| NodeRejection::Invalid(InvalidNodeReason::Uri))?;
-    match value {
-        Value::Object(map) => Ok(map),
-        _ => Err(NodeRejection::Invalid(InvalidNodeReason::Uri)),
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    match deserializer.deserialize_any(ObjectVisitor) {
+        Ok(ParsedObject::Map(map)) => {
+            deserializer
+                .end()
+                .map_err(|_| NodeRejection::Invalid(InvalidNodeReason::Uri))?;
+            Ok(map)
+        }
+        Ok(ParsedObject::DuplicateKey) => Err(NodeRejection::Invalid(
+            InvalidNodeReason::DuplicateParameter,
+        )),
+        Err(_) => Err(NodeRejection::Invalid(InvalidNodeReason::Uri)),
     }
 }
 
-fn reject_duplicate_keys(json: &str) -> Result<(), NodeRejection> {
-    let mut deserializer = serde_json::Deserializer::from_str(json);
-    deserializer
-        .deserialize_map(UniqueKeyVisitor)
-        .map_err(|error| {
-            if error.to_string().contains("duplicate_parameter") {
-                NodeRejection::Invalid(InvalidNodeReason::DuplicateParameter)
-            } else {
-                NodeRejection::Invalid(InvalidNodeReason::Uri)
-            }
-        })
-}
+struct ObjectVisitor;
 
-struct UniqueKeyVisitor;
-
-impl<'de> Visitor<'de> for UniqueKeyVisitor {
-    type Value = ();
+impl<'de> Visitor<'de> for ObjectVisitor {
+    type Value = ParsedObject;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a JSON object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut seen = BTreeSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key) {
-                return Err(de::Error::custom("duplicate_parameter"));
+        let mut object = serde_json::Map::new();
+        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+            if object.insert(key, value).is_some() {
+                return Ok(ParsedObject::DuplicateKey);
             }
-            let _: Value = map.next_value()?;
         }
-        Ok(())
+        Ok(ParsedObject::Map(object))
     }
 }
 
@@ -292,7 +288,7 @@ fn build_node(fields: Fields) -> Result<ProxyNodeDraft, NodeRejection> {
     let port = fields
         .port
         .ok_or(NodeRejection::Invalid(InvalidNodeReason::Endpoint))?;
-    let endpoint = parse_endpoint(&join_host_port(&add, port))?;
+    let endpoint = endpoint_from_add(&add, port)?;
     let id = fields
         .id
         .ok_or(NodeRejection::Invalid(InvalidNodeReason::Credential))?;
@@ -383,14 +379,25 @@ fn build_transport(
     }
 }
 
-fn join_host_port(add: &str, port: u16) -> String {
-    if add.starts_with('[') {
-        format!("{add}:{port}")
+fn endpoint_from_add(add: &str, port: u16) -> Result<Endpoint, NodeRejection> {
+    let invalid = || NodeRejection::Invalid(InvalidNodeReason::Endpoint);
+    let host = if let Some(address) = add.strip_prefix('[') {
+        let address = address.strip_suffix(']').ok_or_else(invalid)?;
+        if address.contains('%') {
+            return Err(invalid());
+        }
+        Host::Ipv6(address.parse().map_err(|_| invalid())?)
     } else if add.contains(':') {
-        format!("[{add}]:{port}")
+        if add.contains('%') {
+            return Err(invalid());
+        }
+        Host::Ipv6(add.parse().map_err(|_| invalid())?)
+    } else if let Ok(address) = add.parse::<Ipv4Addr>() {
+        Host::Ipv4(address)
     } else {
-        format!("{add}:{port}")
-    }
+        Host::Domain(add.to_owned())
+    };
+    Endpoint::new(host, port).ok_or_else(invalid)
 }
 
 fn json_string(value: &Value) -> Result<String, NodeRejection> {

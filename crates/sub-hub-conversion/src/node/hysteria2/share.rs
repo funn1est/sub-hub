@@ -1,12 +1,9 @@
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    num::NonZeroU16,
-};
+use std::num::NonZeroU16;
 
 use crate::node::{
-    Endpoint, Host, InvalidNodeReason, NodeProtocol, NodeRejection, ProxyNodeDraft,
+    Endpoint, InvalidNodeReason, NodeProtocol, NodeRejection, ProxyNodeDraft,
     UnsupportedCapability, percent,
-    uri::{parse_authority_uri_optional, scan_query},
+    uri::{parse_authority_uri_optional, scan_query, split_host_port},
     vless::share as vless,
 };
 
@@ -56,37 +53,7 @@ fn parse_auth(userinfo: Option<&str>) -> Result<Hysteria2Auth, NodeRejection> {
 
 fn parse_hysteria2_authority(input: &str) -> Result<(Endpoint, Hysteria2Ports), NodeRejection> {
     let invalid = || NodeRejection::Invalid(InvalidNodeReason::Endpoint);
-    let (host, port) = if let Some(bracketed) = input.strip_prefix('[') {
-        let (address, suffix) = bracketed.split_once(']').ok_or_else(invalid)?;
-        if address.contains('%') {
-            return Err(invalid());
-        }
-        let address = address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
-        let port = if suffix.is_empty() {
-            None
-        } else {
-            Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
-        };
-        (Host::Ipv6(address), port)
-    } else if let Some((host, port)) = input.rsplit_once(':') {
-        if host.contains(':') {
-            return Err(invalid());
-        }
-        let host = if let Ok(address) = host.parse::<Ipv4Addr>() {
-            Host::Ipv4(address)
-        } else {
-            Host::Domain(host.to_owned())
-        };
-        (host, Some(port))
-    } else {
-        let host = if let Ok(address) = input.parse::<Ipv4Addr>() {
-            Host::Ipv4(address)
-        } else {
-            Host::Domain(input.to_owned())
-        };
-        (host, None)
-    };
-
+    let (host, port) = split_host_port(input)?;
     let ports = match port {
         None => Hysteria2Ports::Single(NonZeroU16::new(443).expect("443 is nonzero")),
         Some(port) => parse_port_union(port)?,
@@ -149,16 +116,16 @@ fn parse_parameters(query: Option<&str>) -> Result<Parameters, NodeRejection> {
     let mut obfs_password = None;
     let mut pin_sha256 = None;
 
-    for pair in &pairs {
+    for pair in pairs {
         match pair.key {
             "obfs" => {
                 vless::require_nonempty(pair.value.as_ref())?;
-                obfs_type = Some(pair.value.as_ref());
+                obfs_type = Some(pair.value);
             }
             "obfs-password" => {
-                obfs_password = Some(vless::nonempty_owned(pair.value.clone())?);
+                obfs_password = Some(vless::nonempty_owned(pair.value)?);
             }
-            "sni" => sni = Some(vless::nonempty_owned(pair.value.clone())?),
+            "sni" => sni = Some(vless::nonempty_owned(pair.value)?),
             "insecure" | "allowInsecure" => parse_insecure_flag(pair.value.as_ref())?,
             "pinSHA256" => pin_sha256 = Some(parse_pin_sha256(pair.value.as_ref())?),
             "ech" => {
@@ -174,7 +141,7 @@ fn parse_parameters(query: Option<&str>) -> Result<Parameters, NodeRejection> {
         }
     }
 
-    let obfs = match (obfs_type, obfs_password) {
+    let obfs = match (obfs_type.as_deref(), obfs_password) {
         (None, None) => None,
         (Some("salamander"), Some(password)) => Some(Hysteria2Obfs::salamander(password).ok_or(
             NodeRejection::Invalid(InvalidNodeReason::IncompatibleParameter),

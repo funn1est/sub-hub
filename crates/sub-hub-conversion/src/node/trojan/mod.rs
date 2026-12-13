@@ -39,7 +39,7 @@ impl TrojanNode {
     }
 
     fn invariants_hold(&self) -> bool {
-        let transport_is_valid = match self.transport() {
+        match self.transport() {
             VlessTransport::Tcp => true,
             VlessTransport::WebSocket { path, host } => {
                 !path.is_empty() && host.as_ref().is_none_or(|value| !value.is_empty())
@@ -47,18 +47,7 @@ impl TrojanNode {
             VlessTransport::Grpc { service_name } => {
                 service_name.as_ref().is_none_or(|value| !value.is_empty())
             }
-        };
-        let security_is_valid = match self.security() {
-            TrojanSecurity::Tls(options) => options.invariants_hold(),
-            TrojanSecurity::Reality(options) => {
-                options.tls().invariants_hold()
-                    && options.public_key().byte_len() == 32
-                    && options
-                        .short_id()
-                        .is_none_or(|short_id| (1..=8).contains(&short_id.byte_len()))
-            }
-        };
-        transport_is_valid && security_is_valid
+        }
     }
 }
 

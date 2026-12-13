@@ -55,24 +55,13 @@ impl VlessNode {
                 service_name.as_ref().is_none_or(|value| !value.is_empty())
             }
         };
-        let security_is_valid = match self.security() {
-            VlessSecurity::None => true,
-            VlessSecurity::Tls(options) => options.invariants_hold(),
-            VlessSecurity::Reality(options) => {
-                options.tls().invariants_hold()
-                    && options.public_key().byte_len() == 32
-                    && options
-                        .short_id()
-                        .is_none_or(|short_id| (1..=8).contains(&short_id.byte_len()))
-            }
-        };
         let transport_kind = self.transport().kind();
         let security_kind = self.security().kind();
-        let capabilities_are_compatible = transport_kind.is_compatible_with_security(security_kind);
-        let flow_is_valid = self
-            .flow()
-            .is_none_or(|flow| flow.is_compatible_with(transport_kind, security_kind));
-        transport_is_valid && security_is_valid && capabilities_are_compatible && flow_is_valid
+        transport_is_valid
+            && transport_kind.is_compatible_with_security(security_kind)
+            && self
+                .flow()
+                .is_none_or(|flow| flow.is_compatible_with(transport_kind, security_kind))
     }
 }
 
@@ -288,10 +277,6 @@ impl RealityPublicKey {
         Self(bytes)
     }
 
-    pub(crate) const fn byte_len(&self) -> usize {
-        self.0.len()
-    }
-
     pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -309,10 +294,6 @@ pub(crate) struct RealityShortId(Vec<u8>);
 impl RealityShortId {
     pub(crate) fn new(bytes: Vec<u8>) -> Option<Self> {
         (1..=8).contains(&bytes.len()).then_some(Self(bytes))
-    }
-
-    pub(crate) fn byte_len(&self) -> usize {
-        self.0.len()
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {

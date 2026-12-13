@@ -2,7 +2,7 @@ use super::{InvalidNodeReason, NodeRejection, UnsupportedCapability, parse_share
 use crate::node::{
     Host, NodeNameInput, NodeProtocol,
     trojan::TrojanSecurity,
-    vless::{ClientFingerprint, RealityShortId, TlsOptions, VlessTransport},
+    vless::{ClientFingerprint, TlsOptions, VlessTransport},
 };
 
 const PBK: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -197,7 +197,10 @@ fn trojan_accepts_websocket_reality() {
     };
     assert_eq!(options.tls().server_name(), "edge.example");
     assert_eq!(options.tls().fingerprint(), ClientFingerprint::Chrome);
-    assert_eq!(options.short_id().map(RealityShortId::byte_len), Some(2));
+    assert_eq!(
+        options.short_id().map(|short_id| short_id.as_bytes().len()),
+        Some(2)
+    );
 }
 
 #[test]

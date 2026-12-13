@@ -14,8 +14,11 @@ impl Endpoint {
     pub(crate) fn new(host: Host, port: u16) -> Option<Self> {
         let port = NonZeroU16::new(port)?;
         let host = match host {
-            Host::Domain(domain) if is_dns_name(&domain) && !is_numeric_ipv4_lookalike(&domain) => {
-                Host::Domain(domain.to_ascii_lowercase())
+            Host::Domain(mut domain)
+                if is_dns_name(&domain) && !is_numeric_ipv4_lookalike(&domain) =>
+            {
+                domain.make_ascii_lowercase();
+                Host::Domain(domain)
             }
             Host::Domain(_) => return None,
             Host::Ipv4(address) => Host::Ipv4(address),
