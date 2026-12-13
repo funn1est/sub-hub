@@ -370,6 +370,51 @@ fn total_loading_deadline_expires_queued_work_before_remote_io() {
     assert!(!fetched.load(Ordering::SeqCst));
 }
 
+struct UnavailableClock {
+    fetched: Arc<AtomicBool>,
+}
+
+impl RemoteAdapter for UnavailableClock {
+    type FetchFuture<'a> = Ready<Result<RemoteResponse, RemoteFetchError>>;
+
+    fn monotonic_millis(&self) -> u64 {
+        0
+    }
+
+    fn try_monotonic_millis(&self) -> Option<u64> {
+        None
+    }
+
+    fn fetch_once(&self, _attempt: RemoteAttempt) -> Self::FetchFuture<'_> {
+        self.fetched.store(true, Ordering::SeqCst);
+        future::ready(Ok(RemoteResponse::body(
+            StatusCode::OK,
+            REMOTE_SUBSCRIPTION.to_vec(),
+        )))
+    }
+}
+
+#[test]
+fn unavailable_host_clock_times_out_before_remote_io() {
+    let fetched = Arc::new(AtomicBool::new(false));
+    let application = Application::new(
+        UnavailableClock {
+            fetched: Arc::clone(&fetched),
+        },
+        SelfHosts::new(["service.example"]).expect("valid aliases"),
+    );
+    let response =
+        futures::executor::block_on(application.handle(HttpRequest::new_with_inbound_host(
+            Method::GET,
+            "/sub",
+            Some("target=clash&expand=true&url=https%3A%2F%2Fupstream.example%2Fsub"),
+            "service.example",
+        )));
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(!fetched.load(Ordering::SeqCst));
+}
+
 struct DecodedBudgetRemote {
     urls: Arc<Mutex<Vec<String>>>,
     body: Vec<u8>,

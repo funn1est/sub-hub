@@ -36,7 +36,13 @@ impl<A: RemoteAdapter> BrokerSession<'_, A> {
                 && next_index < resources.len()
                 && active.len() < active_cap
             {
-                let now = self.adapter.monotonic_millis();
+                let now = match self.now_millis() {
+                    Ok(now) => now,
+                    Err(error) => {
+                        prefer_earlier(&mut selected_failure, next_index, BatchStop::Host(error));
+                        break;
+                    }
+                };
                 if now >= self.total_deadline_millis {
                     prefer_earlier(
                         &mut selected_failure,

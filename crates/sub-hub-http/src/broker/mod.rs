@@ -82,6 +82,10 @@ pub trait RemoteAdapter {
 
     fn monotonic_millis(&self) -> u64;
 
+    fn try_monotonic_millis(&self) -> Option<u64> {
+        Some(self.monotonic_millis())
+    }
+
     fn supports_https_port(&self, _port: u16) -> bool {
         true
     }
@@ -126,8 +130,8 @@ impl<'a, A: RemoteAdapter> BrokerSession<'a, A> {
             inbound_host: inbound_host.to_owned(),
             budget,
             total_deadline_millis: adapter
-                .monotonic_millis()
-                .saturating_add(budget.session_deadline_millis),
+                .try_monotonic_millis()
+                .map_or(0, |now| now.saturating_add(budget.session_deadline_millis)),
             attempts: AtomicUsize::new(0),
         }
     }
@@ -156,5 +160,11 @@ impl<'a, A: RemoteAdapter> BrokerSession<'a, A> {
     #[must_use]
     pub(crate) const fn active_resource_limit(&self) -> usize {
         self.budget.active_resources
+    }
+
+    pub(super) fn now_millis(&self) -> Result<u64, UniqueFlightHostFailure> {
+        self.adapter
+            .try_monotonic_millis()
+            .ok_or(UniqueFlightHostFailure::Timeout)
     }
 }

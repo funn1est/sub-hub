@@ -15,7 +15,7 @@ impl<A: RemoteAdapter> BrokerSession<'_, A> {
         } = resource;
         let mut redirects = 0;
         loop {
-            if self.adapter.monotonic_millis() >= deadline_millis {
+            if self.now_millis()? >= deadline_millis {
                 return Err(UniqueFlightHostFailure::Timeout);
             }
             if self
@@ -44,7 +44,7 @@ impl<A: RemoteAdapter> BrokerSession<'_, A> {
                     return Err(UniqueFlightHostFailure::Timeout);
                 }
             };
-            if self.adapter.monotonic_millis() >= deadline_millis {
+            if self.now_millis()? >= deadline_millis {
                 return Err(UniqueFlightHostFailure::Timeout);
             }
             if response.status.is_success() {

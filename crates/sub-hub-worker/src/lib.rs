@@ -65,7 +65,11 @@ impl RemoteAdapter for CloudflareRemoteAdapter {
         Pin<Box<dyn Future<Output = Result<RemoteResponse, RemoteFetchError>> + 'a>>;
 
     fn monotonic_millis(&self) -> u64 {
-        monotonic_millis()
+        read_monotonic_millis().unwrap_or(0)
+    }
+
+    fn try_monotonic_millis(&self) -> Option<u64> {
+        read_monotonic_millis()
     }
 
     fn supports_https_port(&self, port: u16) -> bool {
@@ -140,7 +144,7 @@ enum HostFailure {
 struct InvalidBinding(&'static str);
 
 async fn fetch_once(attempt: RemoteAttempt) -> Result<RemoteResponse, RemoteFetchError> {
-    let now = monotonic_millis();
+    let now = read_monotonic_millis().ok_or(RemoteFetchError::Timeout)?;
     let remaining = attempt.deadline_millis().saturating_sub(now);
     if remaining == 0 {
         return Err(RemoteFetchError::Timeout);
@@ -325,11 +329,11 @@ fn map_application_response(application: sub_hub_http::HttpResponse) -> worker::
     Ok(response)
 }
 
-fn monotonic_millis() -> u64 {
+fn read_monotonic_millis() -> Option<u64> {
     let millis = worker::js_sys::global()
         .unchecked_into::<worker::web_sys::WorkerGlobalScope>()
-        .performance()
-        .map_or(0.0, |performance| performance.now());
+        .performance()?
+        .now();
     if millis.is_finite() && millis >= 0.0 {
         #[allow(
             clippy::cast_possible_truncation,
@@ -337,9 +341,9 @@ fn monotonic_millis() -> u64 {
             clippy::cast_sign_loss
         )]
         let millis = millis.min(u64::MAX as f64) as u64;
-        millis
+        Some(millis)
     } else {
-        0
+        None
     }
 }
 
