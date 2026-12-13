@@ -131,10 +131,9 @@ impl fmt::Debug for VlessTransport {
                 .field("path", &"[REDACTED]")
                 .field("host", &host.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
-            Self::Grpc { service_name, mode } => formatter
+            Self::Grpc { service_name } => formatter
                 .debug_struct("Grpc")
                 .field("service_name", &service_name.as_ref().map(|_| "[REDACTED]"))
-                .field("mode", mode)
                 .finish(),
         }
     }
