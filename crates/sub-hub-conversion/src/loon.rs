@@ -3,14 +3,14 @@ use crate::{
     node::vless::{ClientFingerprint, VlessFlow, VlessSecurity, VlessTransport},
     node::vmess::{VmessCipher, VmessSecurity},
     node::{NodeProtocol, ProxyNode},
-    policy::{CompiledPolicyV1, CompiledRuleV1, GroupStrategyV1, IpVersion, RuleMatcherV1},
+    policy::{CompiledPolicyV1, CompiledRuleV1, GroupStrategyV1},
     render::{
-        AdapterRenderError, NodeKeep, RenderedTargetV1, SpelledRule, WalkedGroupItem,
-        bounded_text_sections, hysteria2_has_gecko, hysteria2_has_pin,
-        is_safe_field as ini_safe_field, keep_named, keep_tagged_or_unexpanded, map_compiled_rules,
-        policy_member_token, probe_url_or_default, reality_public_key_base64, reality_short_id_hex,
-        reject_when_empty, render_host_plain, reserved_group_tag, reserved_node_tag,
-        shadowsocks_method, shadowsocks_password, shared_probe_url, unspelled, walk_group_members,
+        AdapterRenderError, NodeKeep, RenderedTargetV1, WalkedGroupItem, bounded_text_sections,
+        hysteria2_has_gecko, hysteria2_has_pin, is_safe_field as ini_safe_field, keep_named,
+        keep_tagged_or_unexpanded, map_compiled_rules, policy_member_token, probe_url_or_default,
+        reality_public_key_base64, reality_short_id_hex, reject_when_empty, render_host_plain,
+        reserved_group_tag, reserved_node_tag, shadowsocks_method, shadowsocks_password,
+        shared_probe_url, spell_rule, walk_group_members,
     },
 };
 
@@ -140,6 +140,28 @@ fn render_hysteria2_line(
     Some(fields.join(","))
 }
 
+fn push_ws(fields: &mut Vec<String>, transport: &VlessTransport) -> Option<()> {
+    let VlessTransport::WebSocket {
+        path,
+        host: ws_host,
+    } = transport
+    else {
+        return Some(());
+    };
+    if !is_safe_field(path) {
+        return None;
+    }
+    fields.push("transport=ws".to_owned());
+    fields.push(format!("path={path}"));
+    if let Some(ws_host) = ws_host {
+        if !is_safe_field(ws_host) {
+            return None;
+        }
+        fields.push(format!("host={ws_host}"));
+    }
+    Some(())
+}
+
 fn render_vmess_line(
     tag: &str,
     host: &str,
@@ -160,23 +182,9 @@ fn render_vmess_line(
         vmess.cipher().as_token().to_owned(),
         uuid,
     ];
-    if let VlessTransport::WebSocket {
-        path,
-        host: ws_host,
-    } = vmess.transport()
-    {
-        if !is_safe_field(path) {
-            return None;
-        }
-        fields.push("transport=ws".to_owned());
-        fields.push(format!("path={path}"));
-        if let Some(ws_host) = ws_host {
-            if !is_safe_field(ws_host) {
-                return None;
-            }
-            fields.push(format!("host={ws_host}"));
-        }
-    } else {
+    let transport = vmess.transport();
+    push_ws(&mut fields, transport)?;
+    if !matches!(transport, VlessTransport::WebSocket { .. }) {
         fields.push("transport=tcp".to_owned());
     }
     fields.push("alterId=0".to_owned());
@@ -220,23 +228,7 @@ fn render_trojan_line(
         password,
     ];
 
-    if let VlessTransport::WebSocket {
-        path,
-        host: ws_host,
-    } = trojan.transport()
-    {
-        if !is_safe_field(path) {
-            return None;
-        }
-        fields.push("transport=ws".to_owned());
-        fields.push(format!("path={path}"));
-        if let Some(ws_host) = ws_host {
-            if !is_safe_field(ws_host) {
-                return None;
-            }
-            fields.push(format!("host={ws_host}"));
-        }
-    }
+    push_ws(&mut fields, trojan.transport())?;
     if let Some(alpn) = options.alpn()
         && alpn.len() == 1
         && is_safe_field(&alpn[0])
@@ -285,23 +277,9 @@ fn render_vless_line(
         uuid,
     ];
 
-    if let VlessTransport::WebSocket {
-        path,
-        host: ws_host,
-    } = vless.transport()
-    {
-        if !is_safe_field(path) {
-            return None;
-        }
-        fields.push("transport=ws".to_owned());
-        fields.push(format!("path={path}"));
-        if let Some(ws_host) = ws_host {
-            if !is_safe_field(ws_host) {
-                return None;
-            }
-            fields.push(format!("host={ws_host}"));
-        }
-    } else {
+    let transport = vless.transport();
+    push_ws(&mut fields, transport)?;
+    if !matches!(transport, VlessTransport::WebSocket { .. }) {
         fields.push("transport=tcp".to_owned());
     }
 
@@ -504,57 +482,9 @@ fn render_rules(
     valid_nodes: &[&str],
 ) -> Result<(Vec<String>, u8), AdapterRenderError> {
     map_compiled_rules(rules, |rule| {
-        let Some(policy) = policy_member_token(
-            rule.target(),
-            "DIRECT",
-            "REJECT",
-            |name| loon_group_tag(name).map(|tag| Some(tag.to_owned())),
-            valid_nodes,
-        )?
-        else {
-            return Ok(unspelled(rule));
-        };
-        let line = match rule.matcher() {
-            RuleMatcherV1::Domain(value) if is_safe_field(value) => {
-                format!("DOMAIN,{value},{policy}")
-            }
-            RuleMatcherV1::DomainSuffix(value) if is_safe_field(value) => {
-                format!("DOMAIN-SUFFIX,{value},{policy}")
-            }
-            RuleMatcherV1::DomainKeyword(value) if is_safe_field(value) => {
-                format!("DOMAIN-KEYWORD,{value},{policy}")
-            }
-            RuleMatcherV1::IpCidr {
-                value,
-                version,
-                no_resolve,
-            } if is_safe_field(value) => {
-                let kind = match version {
-                    IpVersion::V4 => "IP-CIDR",
-                    IpVersion::V6 => "IP-CIDR6",
-                };
-                if *no_resolve {
-                    format!("{kind},{value},{policy},no-resolve")
-                } else {
-                    format!("{kind},{value},{policy}")
-                }
-            }
-            RuleMatcherV1::GeoIpCn => format!("GEOIP,CN,{policy}"),
-            RuleMatcherV1::Match => format!("FINAL,{policy}"),
-            RuleMatcherV1::UrlRegex(value)
-                if !value.is_empty()
-                    && !value.chars().any(|character| character.is_ascii_control()) =>
-            {
-                format!("URL-REGEX,{value},{policy}")
-            }
-            RuleMatcherV1::UrlRegex(_) => return Ok(SpelledRule::OmitUrlRegex),
-            RuleMatcherV1::ProcessName(_) => return Ok(SpelledRule::Drop),
-            RuleMatcherV1::Domain(_)
-            | RuleMatcherV1::DomainSuffix(_)
-            | RuleMatcherV1::DomainKeyword(_)
-            | RuleMatcherV1::IpCidr { .. } => return Ok(unspelled(rule)),
-        };
-        Ok(SpelledRule::Keep(line))
+        spell_rule(rule, valid_nodes, |name| {
+            loon_group_tag(name).map(|tag| Some(tag.to_owned()))
+        })
     })
 }
 

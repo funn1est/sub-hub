@@ -4,13 +4,13 @@ use crate::{
     node::vless::VlessTransport,
     node::vmess::{VmessCipher, VmessSecurity},
     node::{NodeProtocol, ProxyNode},
-    policy::{CompiledPolicyV1, CompiledRuleV1, GroupStrategyV1, IpVersion, RuleMatcherV1},
+    policy::{CompiledPolicyV1, GroupStrategyV1},
     render::{
-        AdapterRenderError, NodeKeep, RenderedTargetV1, SpelledRule, WalkedGroupItem,
-        bounded_text_sections, encode_hex, hysteria2_has_pin, is_safe_field as ini_safe_field,
-        keep_named, keep_tagged_or_unexpanded, map_compiled_rules, policy_member_token,
-        reject_when_empty, render_host_plain, reserved_group_tag, reserved_node_tag,
-        shadowsocks_method, shadowsocks_password, shared_probe_url, unspelled, walk_group_members,
+        AdapterRenderError, NodeKeep, RenderedTargetV1, WalkedGroupItem, bounded_text_sections,
+        encode_hex, hysteria2_has_pin, is_safe_field as ini_safe_field, keep_named,
+        keep_tagged_or_unexpanded, map_compiled_rules, policy_member_token, reject_when_empty,
+        render_host_plain, reserved_group_tag, reserved_node_tag, shadowsocks_method,
+        shadowsocks_password, shared_probe_url, spell_rule, walk_group_members,
     },
 };
 
@@ -348,8 +348,11 @@ fn render_rules(
     policy: &CompiledPolicyV1,
     valid_nodes: &[&str],
 ) -> Result<(Vec<String>, u8), AdapterRenderError> {
-    let (mut rules, omitted_url_regex) =
-        map_compiled_rules(policy.rules(), |rule| spell_rule(rule, valid_nodes))?;
+    let (mut rules, omitted_url_regex) = map_compiled_rules(policy.rules(), |rule| {
+        spell_rule(rule, valid_nodes, |name| {
+            surge_group_tag(name).map(|tag| Some(tag.to_owned()))
+        })
+    })?;
     let mut finals = Vec::new();
     rules.retain(|line| {
         if line.starts_with("FINAL,") {
@@ -377,63 +380,6 @@ fn render_rules(
     }
     rules.extend(finals);
     Ok((rules, omitted_url_regex))
-}
-
-fn spell_rule(
-    rule: &CompiledRuleV1,
-    valid_nodes: &[&str],
-) -> Result<SpelledRule<String>, AdapterRenderError> {
-    let Some(policy) = policy_member_token(
-        rule.target(),
-        "DIRECT",
-        "REJECT",
-        |name| surge_group_tag(name).map(|tag| Some(tag.to_owned())),
-        valid_nodes,
-    )?
-    else {
-        return Ok(unspelled(rule));
-    };
-    let line = match rule.matcher() {
-        RuleMatcherV1::Domain(value) if is_safe_field(value) => {
-            format!("DOMAIN,{value},{policy}")
-        }
-        RuleMatcherV1::DomainSuffix(value) if is_safe_field(value) => {
-            format!("DOMAIN-SUFFIX,{value},{policy}")
-        }
-        RuleMatcherV1::DomainKeyword(value) if is_safe_field(value) => {
-            format!("DOMAIN-KEYWORD,{value},{policy}")
-        }
-        RuleMatcherV1::IpCidr {
-            value,
-            version,
-            no_resolve,
-        } if is_safe_field(value) => {
-            let kind = match version {
-                IpVersion::V4 => "IP-CIDR",
-                IpVersion::V6 => "IP-CIDR6",
-            };
-            if *no_resolve {
-                format!("{kind},{value},{policy},no-resolve")
-            } else {
-                format!("{kind},{value},{policy}")
-            }
-        }
-        RuleMatcherV1::GeoIpCn => format!("GEOIP,CN,{policy}"),
-        RuleMatcherV1::Match => format!("FINAL,{policy}"),
-        RuleMatcherV1::UrlRegex(value)
-            if !value.is_empty()
-                && !value.chars().any(|character| character.is_ascii_control()) =>
-        {
-            format!("URL-REGEX,{value},{policy}")
-        }
-        RuleMatcherV1::UrlRegex(_) => return Ok(SpelledRule::OmitUrlRegex),
-        RuleMatcherV1::ProcessName(_) => return Ok(SpelledRule::Drop),
-        RuleMatcherV1::Domain(_)
-        | RuleMatcherV1::DomainSuffix(_)
-        | RuleMatcherV1::DomainKeyword(_)
-        | RuleMatcherV1::IpCidr { .. } => return Ok(unspelled(rule)),
-    };
-    Ok(SpelledRule::Keep(line))
 }
 
 #[cfg(test)]

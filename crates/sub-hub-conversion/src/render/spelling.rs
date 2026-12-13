@@ -14,13 +14,16 @@ use base64::{
 };
 use serde::Serialize;
 
-use super::AdapterRenderError;
+use super::{AdapterRenderError, SpelledRule, unspelled};
 use crate::{
     node::Host,
     node::hysteria2::{Hysteria2Node, Hysteria2Obfs, Hysteria2Ports},
     node::shadowsocks::{ShadowsocksCipher, ShadowsocksCredential},
     node::vless::{ClientFingerprint, RealityOptions},
-    policy::{BUILTIN_AUTO_PROBE_URL, CompiledPolicyV1, GroupStrategyV1, PolicyMemberV1},
+    policy::{
+        BUILTIN_AUTO_PROBE_URL, CompiledPolicyV1, CompiledRuleV1, GroupStrategyV1, IpVersion,
+        PolicyMemberV1, RuleMatcherV1,
+    },
 };
 
 /// Adapter-opt-in: gecko salamander is unspellable on Loon, Egern, and sing-box.
@@ -344,6 +347,60 @@ pub(crate) fn reserved_group_tag<'a>(
         return Err(AdapterRenderError::Internal);
     }
     Ok(name)
+}
+
+/// Surge and Loon classical rule line. The closure spells the group name.
+pub(crate) fn spell_rule(
+    rule: &CompiledRuleV1,
+    valid_nodes: &[&str],
+    group_token: impl FnOnce(&str) -> Result<Option<String>, AdapterRenderError>,
+) -> Result<SpelledRule<String>, AdapterRenderError> {
+    let Some(policy) =
+        policy_member_token(rule.target(), "DIRECT", "REJECT", group_token, valid_nodes)?
+    else {
+        return Ok(unspelled(rule));
+    };
+    let line = match rule.matcher() {
+        RuleMatcherV1::Domain(value) if is_safe_field(value, true) => {
+            format!("DOMAIN,{value},{policy}")
+        }
+        RuleMatcherV1::DomainSuffix(value) if is_safe_field(value, true) => {
+            format!("DOMAIN-SUFFIX,{value},{policy}")
+        }
+        RuleMatcherV1::DomainKeyword(value) if is_safe_field(value, true) => {
+            format!("DOMAIN-KEYWORD,{value},{policy}")
+        }
+        RuleMatcherV1::IpCidr {
+            value,
+            version,
+            no_resolve,
+        } if is_safe_field(value, true) => {
+            let kind = match version {
+                IpVersion::V4 => "IP-CIDR",
+                IpVersion::V6 => "IP-CIDR6",
+            };
+            if *no_resolve {
+                format!("{kind},{value},{policy},no-resolve")
+            } else {
+                format!("{kind},{value},{policy}")
+            }
+        }
+        RuleMatcherV1::GeoIpCn => format!("GEOIP,CN,{policy}"),
+        RuleMatcherV1::Match => format!("FINAL,{policy}"),
+        RuleMatcherV1::UrlRegex(value)
+            if !value.is_empty()
+                && !value.chars().any(|character| character.is_ascii_control()) =>
+        {
+            format!("URL-REGEX,{value},{policy}")
+        }
+        RuleMatcherV1::UrlRegex(_) => return Ok(SpelledRule::OmitUrlRegex),
+        RuleMatcherV1::ProcessName(_) => return Ok(SpelledRule::Drop),
+        RuleMatcherV1::Domain(_)
+        | RuleMatcherV1::DomainSuffix(_)
+        | RuleMatcherV1::DomainKeyword(_)
+        | RuleMatcherV1::IpCidr { .. } => return Ok(unspelled(rule)),
+    };
+    Ok(SpelledRule::Keep(line))
 }
 
 struct BoundedVec {
