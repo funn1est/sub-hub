@@ -58,6 +58,7 @@ pub struct UniqueFlightFetchPlan<'a> {
     pub leftover_count: usize,
     pub max_body_bytes: usize,
     pub capture_subscription_user_info: bool,
+    pub remaining_decoded_bytes: usize,
 }
 
 impl UniqueFlightFetchPlan<'_> {
@@ -75,6 +76,9 @@ pub enum UniqueFlightBodies {
     Failed {
         loaded: Vec<Vec<u8>>,
         host: UniqueFlightHostFailure,
+    },
+    OverDecodedBudget {
+        loaded: Vec<Vec<u8>>,
     },
 }
 
@@ -281,15 +285,15 @@ impl UniqueFlightSessionV1 {
         }
     }
 
-    fn feed<F>(self, bodies: &[Vec<u8>], accept: &mut F) -> Result<Self, UniqueFlightFillFailure>
+    fn feed<F>(self, bodies: Vec<Vec<u8>>, accept: &mut F) -> Result<Self, UniqueFlightFillFailure>
     where
         F: FnMut(&str) -> Result<Url, UniqueFlightHostFailure>,
     {
         let UniqueFlightSessionV1 { state, stage } = self;
         match stage {
-            Stage::FetchSubscription(fill) => Self::feed_subscription(state, &fill, bodies),
+            Stage::FetchSubscription(fill) => Self::feed_subscription(state, &fill, &bodies),
             Stage::FetchConfig { prepared, fill } => {
-                Self::feed_config(state, prepared, &fill, bodies, accept)
+                Self::feed_config(state, prepared, &fill, &bodies, accept)
             }
             Stage::FetchRuleSets(fetch) => Self::feed_rule_sets(state, fetch, bodies),
             Stage::Ready(_) => Err(UniqueFlightFillFailure::Internal),
@@ -344,15 +348,41 @@ impl UniqueFlightSessionV1 {
         }
     }
 
+    fn over_decoded_budget(self, loaded: &[Vec<u8>]) -> Result<Self, UniqueFlightFillFailure> {
+        let UniqueFlightSessionV1 { state, stage } = self;
+        match stage {
+            Stage::FetchSubscription(fill) => {
+                match fail_subscription_prefix(&fill, &state.sources, loaded) {
+                    UniqueFlightPrefix::Misaligned => {
+                        if loaded.len() == fill.flight_count() {
+                            Self::feed_subscription(state, &fill, loaded)
+                        } else {
+                            Err(UniqueFlightFillFailure::Internal)
+                        }
+                    }
+                    UniqueFlightPrefix::Continue => Err(UniqueFlightFillFailure::ConversionLimit),
+                    UniqueFlightPrefix::Error(error) => {
+                        Err(UniqueFlightFillFailure::from_subscription(error))
+                    }
+                }
+            }
+            Stage::FetchRuleSets(mut fetch) => {
+                fetch.check_hop(loaded, state.decoded_bytes, state.decoded_byte_cap)?;
+                Err(UniqueFlightFillFailure::ConversionLimit)
+            }
+            Stage::FetchConfig { .. } | Stage::Ready(_) => Err(UniqueFlightFillFailure::Internal),
+        }
+    }
+
     fn feed_rule_sets(
         mut state: SessionState,
         mut fetch: RuleSetFetch,
-        hop: &[Vec<u8>],
+        mut hop: Vec<Vec<u8>>,
     ) -> Result<Self, UniqueFlightFillFailure> {
-        fetch.check_hop(hop, state.decoded_bytes, state.decoded_byte_cap)?;
+        fetch.check_hop(&hop, state.decoded_bytes, state.decoded_byte_cap)?;
         let unique_count = fetch.unique_count();
         state.credit_decoded(hop.iter().map(Vec::len))?;
-        fetch.loaded.extend(hop.iter().cloned());
+        fetch.loaded.append(&mut hop);
         if fetch.loaded.len() == unique_count {
             return keep_pass_loaded_rule_sets(state, fetch);
         }
@@ -565,6 +595,11 @@ impl UniqueFlightFetch {
             leftover_count: indices.len(),
             max_body_bytes: self.session.fetch_max_body_bytes(),
             capture_subscription_user_info: self.session.fetch_capture_subscription_user_info(),
+            remaining_decoded_bytes: self
+                .session
+                .state
+                .decoded_byte_cap
+                .saturating_sub(self.session.state.decoded_bytes),
         }
     }
 
@@ -575,11 +610,12 @@ impl UniqueFlightFetch {
         mut accept_outbound: impl FnMut(&str) -> Result<Url, UniqueFlightHostFailure>,
     ) -> UniqueFlightDrive {
         let result = match bodies {
-            UniqueFlightBodies::Complete(bodies) => {
-                self.session.feed(&bodies, &mut accept_outbound)
-            }
+            UniqueFlightBodies::Complete(bodies) => self.session.feed(bodies, &mut accept_outbound),
             UniqueFlightBodies::Failed { loaded, host } => {
                 self.session.advance_fetch_failed(&loaded, host)
+            }
+            UniqueFlightBodies::OverDecodedBudget { loaded } => {
+                self.session.over_decoded_budget(&loaded)
             }
         };
         match result {
@@ -633,6 +669,10 @@ impl fmt::Debug for UniqueFlightBodies {
                 .debug_struct("Failed")
                 .field("loaded_count", &loaded.len())
                 .field("host", host)
+                .finish(),
+            Self::OverDecodedBudget { loaded } => formatter
+                .debug_struct("OverDecodedBudget")
+                .field("loaded_count", &loaded.len())
                 .finish(),
         }
     }

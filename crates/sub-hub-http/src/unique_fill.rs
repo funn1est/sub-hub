@@ -66,8 +66,17 @@ async fn complete_fetch<A: RemoteAdapter>(
     }
     let resources = remote_resources(&plan);
     let capture = plan.capture_subscription_user_info;
+    let remaining_decoded_bytes = plan.remaining_decoded_bytes;
+    let charge = if plan.max_body_bytes == sub_hub_conversion::MAX_SUBSCRIPTION_INPUT_BYTES {
+        sub_hub_conversion::subscription_decoded_len
+    } else {
+        raw_body_charge
+    };
 
-    match broker.load_remote_resources(&resources).await {
+    match broker
+        .load_remote_resources(&resources, remaining_decoded_bytes, charge)
+        .await
+    {
         UniqueFetchBatch::Complete(responses) => {
             if capture {
                 *eligible_metadata = responses.first().and_then(|response| {
@@ -83,6 +92,11 @@ async fn complete_fetch<A: RemoteAdapter>(
         UniqueFetchBatch::Failed { loaded, host } => {
             finish_fetch(fetch, UniqueFlightBodies::Failed { loaded, host }, broker)
         }
+        UniqueFetchBatch::OverDecodedBudget { loaded } => finish_fetch(
+            fetch,
+            UniqueFlightBodies::OverDecodedBudget { loaded },
+            broker,
+        ),
         UniqueFetchBatch::Misaligned => {
             drop(fetch);
             UniqueFlightDrive::Ended(Err(UniqueFlightFillFailure::Internal))
@@ -96,6 +110,10 @@ fn finish_fetch<A: RemoteAdapter>(
     broker: &BrokerSession<'_, A>,
 ) -> UniqueFlightDrive {
     fetch.fulfill(bodies, accept_outbound(broker))
+}
+
+fn raw_body_charge(body: &[u8]) -> usize {
+    body.len()
 }
 
 fn remote_resources(plan: &sub_hub_conversion::UniqueFlightFetchPlan<'_>) -> Vec<RemoteResource> {

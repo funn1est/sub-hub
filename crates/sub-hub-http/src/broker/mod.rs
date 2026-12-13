@@ -95,6 +95,9 @@ pub(crate) enum UniqueFetchBatch {
         loaded: Vec<Vec<u8>>,
         host: UniqueFlightHostFailure,
     },
+    OverDecodedBudget {
+        loaded: Vec<Vec<u8>>,
+    },
     Misaligned,
 }
 

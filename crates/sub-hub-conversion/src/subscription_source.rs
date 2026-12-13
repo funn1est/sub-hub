@@ -206,6 +206,14 @@ enum ContainerSelectionError {
     DecodedTooLarge,
 }
 
+#[must_use]
+pub fn subscription_decoded_len(body: &[u8]) -> usize {
+    match select_container(body) {
+        Ok(selected) => selected.len(),
+        Err(ContainerSelectionError::DecodedTooLarge) => body.len(),
+    }
+}
+
 fn select_container(input: &[u8]) -> Result<Cow<'_, [u8]>, ContainerSelectionError> {
     let probe = strip_one_terminal_line_ending(input);
     if contains_bytes(probe, b"://") || probe.contains(&b'\n') || probe.contains(&b'\r') {

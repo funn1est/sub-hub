@@ -369,3 +369,57 @@ fn total_loading_deadline_expires_queued_work_before_remote_io() {
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(!fetched.load(Ordering::SeqCst));
 }
+
+struct DecodedBudgetRemote {
+    urls: Arc<Mutex<Vec<String>>>,
+    body: Vec<u8>,
+}
+
+impl RemoteAdapter for DecodedBudgetRemote {
+    type FetchFuture<'a> = Ready<Result<RemoteResponse, RemoteFetchError>>;
+
+    fn monotonic_millis(&self) -> u64 {
+        0
+    }
+
+    fn fetch_once(&self, attempt: RemoteAttempt) -> Self::FetchFuture<'_> {
+        self.urls
+            .lock()
+            .expect("test recorder lock")
+            .push(attempt.url().to_owned());
+        future::ready(Ok(RemoteResponse::body(StatusCode::OK, self.body.clone())))
+    }
+}
+
+#[test]
+fn subscription_batch_over_the_decoded_budget_stops_early() {
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let mut body = b"vless://01234567-89ab-cdef-0123-456789abcdef@example.com:443#Alpha\n".to_vec();
+    body.resize(2_000_000, b'#');
+    let application = Application::new(
+        DecodedBudgetRemote {
+            urls: Arc::clone(&urls),
+            body,
+        },
+        SelfHosts::new(["service.example"]).expect("valid aliases"),
+    );
+    let encoded_sources = (0..16)
+        .map(|index| query_for_source(&format!("https://node-{index}.example/sub")))
+        .map(|query| query.replace("target=clash&url=", ""))
+        .collect::<Vec<_>>()
+        .join("%7C");
+    let query = format!("target=clash&expand=true&url={encoded_sources}");
+    let response = futures::executor::block_on(application.handle(
+        HttpRequest::new_with_inbound_host(Method::GET, "/sub", Some(&query), "service.example"),
+    ));
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.body(), b"Resource limit exceeded!");
+    let urls = urls.lock().expect("test recorder lock");
+    assert!(
+        urls.len() < 16,
+        "fetched {} remotes, including the last: {}",
+        urls.len(),
+        urls.iter().any(|url| url.contains("node-15.example"))
+    );
+}

@@ -853,8 +853,16 @@ fn aggregate_crossing_stops_later_rule_set_chunks() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(response.body(), b"Resource limit exceeded!");
     let requested_urls = requested_urls.lock().expect("test recorder lock");
-    assert_eq!(requested_urls.len(), 9, "one Config plus two chunks");
-    assert!(!requested_urls.iter().any(|url| url.contains("rules8")));
+    assert_eq!(
+        requested_urls.len(),
+        7,
+        "config, the first chunk, and the two bodies that cross the remaining budget"
+    );
+    assert!(
+        !requested_urls.iter().any(|url| {
+            url.contains("rules6") || url.contains("rules7") || url.contains("rules8")
+        })
+    );
 }
 
 #[derive(Clone)]

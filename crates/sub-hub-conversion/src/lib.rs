@@ -48,6 +48,7 @@ pub(crate) use subscription_prepare::{
     PreparedSubscriptionV1, SubscriptionPreparationError, SubscriptionSourceV1,
     prepare_subscription_v1,
 };
+pub use subscription_source::subscription_decoded_len;
 pub use target::OutputTarget;
 pub(crate) use unique_fill::UniqueFlightFillV1;
 pub use unique_fill::{
