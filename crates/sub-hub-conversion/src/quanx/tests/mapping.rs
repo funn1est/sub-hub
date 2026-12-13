@@ -331,3 +331,31 @@ fn unexpanded_acl4ssr_url_test_uses_resource_tag_regex() {
     assert!(!text.contains("static = Nodes, subs-example"));
     assert!(!text.contains("static = Nodes, reject"));
 }
+
+#[test]
+fn password_containing_tag_keeps_renamed_health_tag() {
+    let config = concat!(
+        "[custom]\n",
+        "enable_rule_generator=true\n",
+        "overwrite_original_rules=true\n",
+        "custom_proxy_group=One`url-test`.*`https://one.example/generate_204`300\n",
+        "custom_proxy_group=Two`fallback`.*`https://two.example/generate_204`60\n",
+        "ruleset=Two,[]FINAL\n",
+    );
+    let output = render_acl4ssr_target(
+        OutputTarget::Quanx,
+        "ss://aes-128-gcm:tag=Alpha@example.com:8388#Alpha",
+        config.as_bytes(),
+        &[],
+    )
+    .expect("ok");
+    let text = std::str::from_utf8(output.as_bytes()).expect("utf8");
+    assert!(text.contains(
+        "shadowsocks=example.com:8388, method=aes-128-gcm, password=tag=Alpha, udp-relay=true, fast-open=false, tag=Alpha\n"
+    ));
+    assert!(text.contains(
+        "shadowsocks=example.com:8388, method=aes-128-gcm, password=tag=Alpha, udp-relay=true, fast-open=false, server_check_url=https://two.example/generate_204, tag=Alpha~u2\n"
+    ));
+    assert!(text.contains("available = Two, Alpha~u2"));
+    assert!(text.contains("url-latency-benchmark = One, Alpha,"));
+}

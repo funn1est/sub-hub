@@ -33,7 +33,7 @@ pub(crate) fn render_quanx_from_policy_v1(
     let remote_tags = quanx_unexpanded_tags(policy, &valid)?;
     let remotes = render_server_remote(policy, &remote_tags)?;
     let groups = render_groups(policy, &valid, &unique_urls, &remote_tags)?;
-    let servers = expand_servers(servers, policy, &valid, &unique_urls)?;
+    let servers = expand_servers(servers, policy, &unique_urls)?;
     let (rules, omitted_url_regex) = render_rules(policy.rules())?;
 
     let mut leading = String::new();
@@ -73,15 +73,18 @@ pub(crate) fn render_quanx_from_policy_v1(
 }
 
 fn encode_node(node: &ProxyNode) -> Result<ServerRecord, NodeKeep> {
-    keep_named(quanx_node_tag(node.name().as_str()), |tag| {
-        render_server_line(node, tag)
+    keep_named(quanx_node_tag(node.name().as_str()), |_| {
+        render_server_line(node)
     })
-    .map(|(original_tag, line)| ServerRecord { original_tag, line })
+    .map(|(original_tag, fields)| ServerRecord {
+        original_tag,
+        fields,
+    })
 }
 
 struct ServerRecord {
     original_tag: String,
-    line: String,
+    fields: Vec<String>,
 }
 
 const QUANX_RESERVED_NODE_TAGS: [&str; 3] = ["direct", "reject", "proxy"];
@@ -101,7 +104,7 @@ fn is_safe_field(value: &str) -> bool {
     ini_safe_field(value, false)
 }
 
-fn render_server_line(node: &ProxyNode, tag: &str) -> Option<String> {
+fn render_server_line(node: &ProxyNode) -> Option<Vec<String>> {
     let endpoint = format!(
         "{}:{}",
         render_host_bracketed(node.endpoint().host()),
@@ -110,44 +113,38 @@ fn render_server_line(node: &ProxyNode, tag: &str) -> Option<String> {
     if !is_safe_field(&endpoint) {
         return None;
     }
-    let line = match node.protocol() {
-        NodeProtocol::Vless(vless) => render_vless_line(&endpoint, vless, tag)?,
+    match node.protocol() {
+        NodeProtocol::Vless(vless) => render_vless_line(&endpoint, vless),
         NodeProtocol::Shadowsocks(shadowsocks) => {
             let password = shadowsocks_password(shadowsocks.credential());
             if !is_safe_field(&password) {
                 return None;
             }
-            let mut line = format!(
-                "shadowsocks={endpoint}, method={}, password={password}, udp-relay=true, fast-open=false",
-                shadowsocks_method(shadowsocks.cipher())
-            );
+            let mut fields = vec![
+                format!("shadowsocks={endpoint}"),
+                format!("method={}", shadowsocks_method(shadowsocks.cipher())),
+                format!("password={password}"),
+                "udp-relay=true".to_owned(),
+                "fast-open=false".to_owned(),
+            ];
             if let Some(obfs) = shadowsocks.obfs() {
-                line.push_str(", obfs=");
-                line.push_str(obfs.mode().as_token());
+                fields.push(format!("obfs={}", obfs.mode().as_token()));
                 if let Some(host) = obfs.host() {
                     if !is_safe_field(host) {
                         return None;
                     }
-                    line.push_str(", obfs-host=");
-                    line.push_str(host);
+                    fields.push(format!("obfs-host={host}"));
                 }
             }
-            line.push_str(", tag=");
-            line.push_str(tag);
-            line
+            Some(fields)
         }
-        NodeProtocol::Trojan(trojan) => render_trojan_line(&endpoint, trojan, tag)?,
-        NodeProtocol::Vmess(vmess) => render_vmess_line(&endpoint, vmess, tag)?,
-        NodeProtocol::Hysteria2(_) | NodeProtocol::Tuic(_) => return None,
-    };
-    Some(line)
+        NodeProtocol::Trojan(trojan) => render_trojan_line(&endpoint, trojan),
+        NodeProtocol::Vmess(vmess) => render_vmess_line(&endpoint, vmess),
+        NodeProtocol::Hysteria2(_) | NodeProtocol::Tuic(_) => None,
+    }
 }
 
-fn render_vless_line(
-    endpoint: &str,
-    vless: &crate::node::vless::VlessNode,
-    tag: &str,
-) -> Option<String> {
+fn render_vless_line(endpoint: &str, vless: &crate::node::vless::VlessNode) -> Option<Vec<String>> {
     if matches!(vless.transport(), VlessTransport::Grpc { .. }) {
         return None;
     }
@@ -218,15 +215,10 @@ fn render_vless_line(
     }
     fields.push("udp-relay=true".to_owned());
     fields.push("fast-open=false".to_owned());
-    fields.push(format!("tag={tag}"));
-    Some(fields.join(", "))
+    Some(fields)
 }
 
-fn render_vmess_line(
-    endpoint: &str,
-    vmess: &crate::node::vmess::VmessNode,
-    tag: &str,
-) -> Option<String> {
+fn render_vmess_line(endpoint: &str, vmess: &crate::node::vmess::VmessNode) -> Option<Vec<String>> {
     if matches!(vmess.transport(), VlessTransport::Grpc { .. }) {
         return None;
     }
@@ -283,15 +275,13 @@ fn render_vmess_line(
     }
     fields.push("udp-relay=true".to_owned());
     fields.push("fast-open=false".to_owned());
-    fields.push(format!("tag={tag}"));
-    Some(fields.join(", "))
+    Some(fields)
 }
 
 fn render_trojan_line(
     endpoint: &str,
     trojan: &crate::node::trojan::TrojanNode,
-    tag: &str,
-) -> Option<String> {
+) -> Option<Vec<String>> {
     if matches!(trojan.transport(), VlessTransport::Grpc { .. }) {
         return None;
     }
@@ -338,8 +328,7 @@ fn render_trojan_line(
     }
     fields.push("udp-relay=true".to_owned());
     fields.push("fast-open=false".to_owned());
-    fields.push(format!("tag={tag}"));
-    Some(fields.join(", "))
+    Some(fields)
 }
 
 fn push_trojan_tls_fields(
@@ -649,14 +638,10 @@ fn health_tag(original: &str, url: &str, unique_urls: &[&str]) -> String {
 fn expand_servers(
     servers: Vec<ServerRecord>,
     policy: &CompiledPolicyV1,
-    valid_nodes: &[&str],
     unique_urls: &[&str],
 ) -> Result<Vec<String>, AdapterRenderError> {
     let mut lines = Vec::new();
     for server in servers {
-        if !valid_nodes.contains(&server.original_tag.as_str()) {
-            continue;
-        }
         let mut urls = Vec::new();
         for group in policy.groups() {
             let Some(url) = automatic_url(group.strategy()) else {
@@ -671,7 +656,7 @@ fn expand_servers(
             }
         }
         if urls.is_empty() {
-            lines.push(server.line);
+            lines.push(join_server_line(&server.fields, None, &server.original_tag));
             continue;
         }
         for url in urls {
@@ -679,27 +664,22 @@ fn expand_servers(
                 return Err(AdapterRenderError::Internal);
             }
             let tag = health_tag(&server.original_tag, url, unique_urls);
-            let mut line = replace_tag(&server.line, &server.original_tag, &tag);
-            if unique_urls.len() > 1 && unique_urls.first().is_some_and(|general| *general != url) {
-                line = insert_before_tag(&line, &format!("server_check_url={url}"));
-            }
-            lines.push(line);
+            let check_url = (unique_urls.len() > 1
+                && unique_urls.first().is_some_and(|general| *general != url))
+            .then_some(url);
+            lines.push(join_server_line(&server.fields, check_url, &tag));
         }
     }
     Ok(lines)
 }
 
-fn replace_tag(line: &str, original: &str, next: &str) -> String {
-    let needle = format!("tag={original}");
-    let replacement = format!("tag={next}");
-    line.replacen(&needle, &replacement, 1)
-}
-
-fn insert_before_tag(line: &str, field: &str) -> String {
-    match line.rfind(", tag=") {
-        Some(index) => format!("{}, {}{}", &line[..index], field, &line[index..]),
-        None => format!("{line}, {field}"),
+fn join_server_line(fields: &[String], check_url: Option<&str>, tag: &str) -> String {
+    let mut fields = fields.to_vec();
+    if let Some(url) = check_url {
+        fields.push(format!("server_check_url={url}"));
     }
+    fields.push(format!("tag={tag}"));
+    fields.join(", ")
 }
 
 fn render_rules(rules: &[CompiledRuleV1]) -> Result<(Vec<String>, u8), AdapterRenderError> {
