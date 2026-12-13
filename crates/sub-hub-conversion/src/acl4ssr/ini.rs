@@ -63,8 +63,18 @@ pub(super) enum GroupMember {
     NodeRegex(NodeRegex),
 }
 
-pub(super) struct NodeRegex {
-    pub(super) compiled: Regex,
+pub(super) enum NodeRegex {
+    MatchAll,
+    Compiled(Regex),
+}
+
+impl NodeRegex {
+    pub(super) fn is_match(&self, node_name: &str) -> bool {
+        match self {
+            Self::MatchAll => true,
+            Self::Compiled(compiled) => compiled.is_match(node_name),
+        }
+    }
 }
 
 pub(super) struct GroupPayload {
@@ -280,15 +290,20 @@ fn parse_group(
             {
                 return Err(Acl4SsrPreparationError::ConversionLimit);
             }
-            let compiled = RegexBuilder::new(field)
-                .size_limit(MAX_REGEX_COMPILED_BYTES)
-                .dfa_size_limit(MAX_REGEX_DFA_BYTES)
-                .build()
-                .map_err(|error| match error {
-                    regex::Error::CompiledTooBig(_) => Acl4SsrPreparationError::ConversionLimit,
-                    _ => Acl4SsrPreparationError::InvalidConfig,
-                })?;
-            UnresolvedMember::NodeRegex(NodeRegex { compiled })
+            let node_regex = if *field == ".*" {
+                NodeRegex::MatchAll
+            } else {
+                let compiled = RegexBuilder::new(field)
+                    .size_limit(MAX_REGEX_COMPILED_BYTES)
+                    .dfa_size_limit(MAX_REGEX_DFA_BYTES)
+                    .build()
+                    .map_err(|error| match error {
+                        regex::Error::CompiledTooBig(_) => Acl4SsrPreparationError::ConversionLimit,
+                        _ => Acl4SsrPreparationError::InvalidConfig,
+                    })?;
+                NodeRegex::Compiled(compiled)
+            };
+            UnresolvedMember::NodeRegex(node_regex)
         };
         members.push(member);
     }

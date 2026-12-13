@@ -415,12 +415,13 @@ fn expand_groups(
     let mut empty_count = 0_usize;
     for group in groups {
         let mut members = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen_literals = BTreeSet::new();
+        let mut seen_nodes = BTreeSet::new();
         for member in &group.members {
             match member {
                 GroupMember::LiteralRef(target) => {
                     let member = policy_member(target);
-                    if seen.insert(member.clone()) {
+                    if seen_literals.insert(member.clone()) {
                         push_expanded_member(
                             &mut members,
                             member,
@@ -430,20 +431,20 @@ fn expand_groups(
                     }
                 }
                 GroupMember::NodeRegex(regex) => {
-                    for node_name in node_names {
-                        let member = PolicyMemberV1::Node((*node_name).to_owned());
-                        if regex.compiled.is_match(node_name) && seen.insert(member.clone()) {
-                            push_expanded_member(
-                                &mut members,
-                                member,
-                                &mut total_expanded_members,
-                                &mut total_expanded_member_bytes,
-                            )?;
+                    for &node_name in node_names {
+                        if !regex.is_match(node_name) || !seen_nodes.insert(node_name) {
+                            continue;
                         }
+                        push_expanded_member(
+                            &mut members,
+                            PolicyMemberV1::Node(node_name.to_owned()),
+                            &mut total_expanded_members,
+                            &mut total_expanded_member_bytes,
+                        )?;
                     }
                     if has_unexpanded {
                         let member = PolicyMemberV1::UnexpandedAll;
-                        if seen.insert(member.clone()) {
+                        if seen_literals.insert(member.clone()) {
                             push_expanded_member(
                                 &mut members,
                                 member,
@@ -521,7 +522,10 @@ fn push_expanded_member(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Acl4SsrRenderError;
+    use super::super::ini::Config;
     use super::ParsedRuleSetFlights;
+    use crate::policy::{CompiledPolicyV1, PolicyMemberV1, UnexpandedSubscriptionV1};
 
     #[test]
     fn single_flight_rule_set_body_is_parsed_once_and_replayed() {
@@ -537,5 +541,84 @@ mod tests {
 
         assert_eq!(replay.parse_misses, 1);
         assert_eq!(rule_count, 2);
+    }
+
+    #[test]
+    fn dot_star_expands_every_distinct_name_once_and_keeps_later_literals() {
+        let names = ["Alpha", "Beta", "Alpha", "a\nb", "XBetaY"];
+        let policy = compile_members("Beta`.*`[]DIRECT`NoSuch", &names, &[]).expect("expand");
+        assert_eq!(policy.empty_groups(), 0);
+        assert_eq!(
+            member_labels(policy.groups()[0].members()),
+            [
+                "node:Beta",
+                "node:XBetaY",
+                "node:Alpha",
+                "node:a\nb",
+                "DIRECT",
+            ]
+        );
+    }
+
+    #[test]
+    fn anchored_dot_star_does_not_match_across_a_newline() {
+        let policy = compile_members("^.*$", &["Alpha", "a\nb"], &[]).expect("expand");
+        assert_eq!(member_labels(policy.groups()[0].members()), ["node:Alpha"]);
+    }
+
+    #[test]
+    fn repeated_dot_star_keeps_one_node_and_one_unexpanded_member() {
+        let remote = [UnexpandedSubscriptionV1::new(
+            "remote".to_owned(),
+            "https://upstream.example/sub".to_owned(),
+        )];
+        let policy = compile_members(".*`.*", &["Alpha", "Alpha"], &remote).expect("expand");
+        assert_eq!(
+            member_labels(policy.groups()[0].members()),
+            ["node:Alpha", "ALL"]
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn dot_star_keeps_the_two_million_regex_evaluation_limit() {
+        let over = vec!["n"; 2_000_001];
+        let error = compile_members(".*", &over, &[]).expect_err("over the product limit");
+        assert_eq!(error, Acl4SsrRenderError::ConversionLimit);
+
+        let at_limit = vec!["n"; 2_000_000];
+        let policy = compile_members(".*", &at_limit, &[]).expect("at the product limit");
+        assert_eq!(member_labels(policy.groups()[0].members()), ["node:n"]);
+    }
+
+    fn compile_members(
+        members: &str,
+        node_names: &[&str],
+        unexpanded: &[UnexpandedSubscriptionV1],
+    ) -> Result<CompiledPolicyV1, Acl4SsrRenderError> {
+        let config = format!(
+            "[custom]\nenable_rule_generator=true\ncustom_proxy_group=P`select`{members}\nruleset=P,[]FINAL\noverwrite_original_rules=true\n"
+        );
+        let parsed = Config::parse(config.as_bytes()).expect("group fixture");
+        super::compile_acl4ssr_policy(
+            &parsed.groups,
+            node_names,
+            Vec::new(),
+            unexpanded,
+            Vec::new(),
+        )
+    }
+
+    fn member_labels(members: &[PolicyMemberV1]) -> Vec<String> {
+        members
+            .iter()
+            .map(|member| match member {
+                PolicyMemberV1::Direct => "DIRECT".to_owned(),
+                PolicyMemberV1::Reject => "REJECT".to_owned(),
+                PolicyMemberV1::Group(name) => format!("group:{name}"),
+                PolicyMemberV1::Node(name) => format!("node:{name}"),
+                PolicyMemberV1::UnexpandedAll => "ALL".to_owned(),
+            })
+            .collect()
     }
 }

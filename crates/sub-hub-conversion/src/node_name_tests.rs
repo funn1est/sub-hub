@@ -650,8 +650,14 @@ mod properties {
     use std::collections::BTreeSet;
 
     use proptest::prelude::*;
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    use unicode_segmentation::UnicodeSegmentation;
 
     use super::*;
+    use crate::node_name::{
+        canonicalized_parts, canonicalized_reference_parts, contains_unassigned_for_test,
+        grapheme_prefix_for_test, grapheme_prefix_reference, single_grapheme_exceeds_for_test,
+    };
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
@@ -682,6 +688,50 @@ mod properties {
             prop_assert!(!["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE", "GLOBAL"]
                 .contains(&names[0]));
             prop_assert_eq!(names.iter().copied().collect::<BTreeSet<_>>().len(), names.len());
+        }
+
+        #[test]
+        fn fast_name_normalization_matches_the_reference(
+            characters in prop::collection::vec(any::<char>(), 0..=128),
+        ) {
+            let text: String = characters.into_iter().collect();
+            prop_assert_eq!(
+                canonicalized_parts(&text),
+                canonicalized_reference_parts(&text)
+            );
+            prop_assert_eq!(
+                contains_unassigned_for_test(&text),
+                text.chars()
+                    .any(|character| character.general_category() == GeneralCategory::Unassigned)
+            );
+        }
+
+        #[test]
+        fn fast_name_normalization_matches_the_reference_on_ascii(
+            bytes in prop::collection::vec(0u8..=127, 0..=128),
+        ) {
+            let text = String::from_utf8(bytes).expect("ascii bytes are utf-8");
+            prop_assert_eq!(
+                canonicalized_parts(&text),
+                canonicalized_reference_parts(&text)
+            );
+            prop_assert!(!contains_unassigned_for_test(&text));
+        }
+
+        #[test]
+        fn grapheme_fast_path_matches_the_scan(
+            characters in prop::collection::vec(any::<char>(), 0..=128),
+            budget in 0usize..=160,
+        ) {
+            let text: String = characters.into_iter().collect();
+            prop_assert_eq!(
+                grapheme_prefix_for_test(&text, budget),
+                grapheme_prefix_reference(&text, budget)
+            );
+            let scanned = text
+                .graphemes(true)
+                .any(|grapheme| grapheme.len() > budget);
+            prop_assert_eq!(single_grapheme_exceeds_for_test(&text, budget), scanned);
         }
     }
 }

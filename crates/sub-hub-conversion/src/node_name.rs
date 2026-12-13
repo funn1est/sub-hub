@@ -1,9 +1,10 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc, is_nfc_quick};
 use unicode_properties::{EmojiStatus, GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -159,11 +160,7 @@ pub(crate) fn resolve_node_names(
                         diagnostics.increment(NodeNameDiagnosticKind::OversizedFallback);
                         fallback_name(&node)
                     }
-                    NodeNameInput::Decoded(input)
-                        if input.chars().any(|character| {
-                            character.general_category() == GeneralCategory::Unassigned
-                        }) =>
-                    {
+                    NodeNameInput::Decoded(input) if contains_unassigned(input) => {
                         #[cfg(test)]
                         diagnostics
                             .increment(NodeNameDiagnosticKind::UnassignedOrNoncharacterFallback);
@@ -188,11 +185,7 @@ pub(crate) fn resolve_node_names(
                             diagnostics
                                 .increment(NodeNameDiagnosticKind::EmptyAfterCleaningFallback);
                             fallback_name(&node)
-                        } else if canonicalized
-                            .text
-                            .graphemes(true)
-                            .any(|grapheme| grapheme.len() > 122)
-                        {
+                        } else if single_grapheme_exceeds(&canonicalized.text, 122) {
                             #[cfg(test)]
                             diagnostics
                                 .increment(NodeNameDiagnosticKind::OversizedSingleGraphemeFallback);
@@ -318,11 +311,7 @@ pub(crate) fn validate_group_name(group_name: &str) -> Option<GroupNameError> {
         Some(GroupNameError::Empty)
     } else if group_name.len() > 128 {
         Some(GroupNameError::TooLong)
-    } else if group_name
-        .chars()
-        .any(|character| character.general_category() == GeneralCategory::Unassigned)
-        || canonicalize(group_name).text != group_name
-    {
+    } else if contains_unassigned(group_name) || canonicalize(group_name).text != group_name {
         Some(GroupNameError::NonCanonical)
     } else if group_name.contains(',') {
         Some(GroupNameError::ContainsComma)
@@ -332,6 +321,9 @@ pub(crate) fn validate_group_name(group_name: &str) -> Option<GroupNameError> {
 }
 
 fn grapheme_prefix(input: &str, byte_budget: usize) -> String {
+    if input.len() <= byte_budget {
+        return input.to_owned();
+    }
     let mut end = 0;
     for grapheme in input.graphemes(true) {
         let candidate_end = end + grapheme.len();
@@ -341,6 +333,13 @@ fn grapheme_prefix(input: &str, byte_budget: usize) -> String {
         end = candidate_end;
     }
     input[..end].to_owned()
+}
+
+fn single_grapheme_exceeds(text: &str, max_bytes: usize) -> bool {
+    text.len() > max_bytes
+        && text
+            .graphemes(true)
+            .any(|grapheme| grapheme.len() > max_bytes)
 }
 
 fn fallback_name(node: &ProxyNodeDraft) -> String {
@@ -367,25 +366,59 @@ struct CanonicalizedName {
     nfc_normalized: bool,
 }
 
-fn canonicalize(input: &str) -> CanonicalizedName {
-    let whitespace_canonicalized = canonicalize_whitespace(input);
-    let whitespace_changed = whitespace_canonicalized != input;
-    let (cleaned, unsafe_codepoints_removed) = remove_unsafe_codepoints(&whitespace_canonicalized);
-    let normalized: String = cleaned.nfc().collect();
-    let nfc_normalized = normalized != cleaned;
+fn contains_unassigned(input: &str) -> bool {
+    !input.is_ascii()
+        && input
+            .chars()
+            .any(|character| character.general_category() == GeneralCategory::Unassigned)
+}
 
+fn canonicalize(input: &str) -> CanonicalizedName {
+    if input.is_ascii() {
+        return canonicalize_ascii(input);
+    }
+    let (whitespace, whitespace_changed) = fold_whitespace(input);
+    let (cleaned, unsafe_codepoints_removed) = remove_unsafe_codepoints(whitespace.as_ref());
+    let (text, nfc_normalized) = apply_nfc(cleaned);
     CanonicalizedName {
-        text: normalized,
+        text,
         whitespace_changed,
         unsafe_codepoints_removed,
         nfc_normalized,
     }
 }
 
-fn canonicalize_whitespace(input: &str) -> String {
+fn canonicalize_ascii(input: &str) -> CanonicalizedName {
+    if whitespace_is_identity(input) && !input.chars().any(is_ascii_removed_control) {
+        return CanonicalizedName {
+            text: input.to_owned(),
+            whitespace_changed: false,
+            unsafe_codepoints_removed: false,
+            nfc_normalized: false,
+        };
+    }
+    let (whitespace, whitespace_changed) = fold_whitespace(input);
+    let (text, unsafe_codepoints_removed) = strip_ascii_controls(whitespace.into_owned());
+    CanonicalizedName {
+        text,
+        whitespace_changed,
+        unsafe_codepoints_removed,
+        nfc_normalized: false,
+    }
+}
+
+fn fold_whitespace(input: &str) -> (Cow<'_, str>, bool) {
+    if whitespace_is_identity(input) {
+        return (Cow::Borrowed(input), false);
+    }
+    let folded = fold_whitespace_owned(input);
+    let changed = folded != input;
+    (Cow::Owned(folded), changed)
+}
+
+fn fold_whitespace_owned(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut pending_space = false;
-
     for character in input.chars() {
         if unicode_17::is_white_space(character) {
             pending_space = !output.is_empty();
@@ -397,16 +430,64 @@ fn canonicalize_whitespace(input: &str) -> String {
             output.push(character);
         }
     }
-
     output
 }
 
-fn remove_unsafe_codepoints(input: &str) -> (String, bool) {
+fn whitespace_is_identity(input: &str) -> bool {
+    let mut saw_character = false;
+    let mut previous_was_space = false;
+    for character in input.chars() {
+        if unicode_17::is_white_space(character) {
+            if !saw_character || previous_was_space || character != ' ' {
+                return false;
+            }
+            previous_was_space = true;
+        } else {
+            previous_was_space = false;
+            saw_character = true;
+        }
+    }
+    !previous_was_space
+}
+
+fn strip_ascii_controls(mut text: String) -> (String, bool) {
+    if !text.chars().any(is_ascii_removed_control) {
+        return (text, false);
+    }
+    text.retain(|character| !is_ascii_removed_control(character));
+    (text, true)
+}
+
+fn is_ascii_removed_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0000}'..='\u{0008}' | '\u{000e}'..='\u{001f}' | '\u{007f}'
+    )
+}
+
+fn apply_nfc(cleaned: Cow<'_, str>) -> (String, bool) {
+    let already_nfc = match is_nfc_quick(cleaned.chars()) {
+        IsNormalized::Yes => true,
+        IsNormalized::No => false,
+        IsNormalized::Maybe => is_nfc(cleaned.as_ref()),
+    };
+    if already_nfc {
+        return (cleaned.into_owned(), false);
+    }
+    let normalized: String = cleaned.as_ref().nfc().collect();
+    let nfc_normalized = normalized != cleaned.as_ref();
+    (normalized, nfc_normalized)
+}
+
+fn remove_unsafe_codepoints(input: &str) -> (Cow<'_, str>, bool) {
+    if !input.chars().any(is_removed_codepoint) {
+        return (Cow::Borrowed(input), false);
+    }
+
     let characters: Vec<char> = input.chars().collect();
     let mut output = String::with_capacity(input.len());
     let mut removed = false;
     let mut index = 0;
-
     while index < characters.len() {
         if let Some(end) = emoji_tag_sequence_end(&characters, index) {
             output.extend(characters[index..end].iter());
@@ -415,22 +496,24 @@ fn remove_unsafe_codepoints(input: &str) -> (String, bool) {
         }
 
         let character = characters[index];
-        let must_remove = unicode_17::is_bidi_control(character)
-            || (!unicode_17::is_join_control(character)
-                && !unicode_17::is_variation_selector(character)
-                && (matches!(
-                    character.general_category(),
-                    GeneralCategory::Control | GeneralCategory::Format
-                ) || unicode_17::is_default_ignorable(character)));
-        if must_remove {
+        if is_removed_codepoint(character) {
             removed = true;
         } else {
             output.push(character);
         }
         index += 1;
     }
+    (Cow::Owned(output), removed)
+}
 
-    (output, removed)
+fn is_removed_codepoint(character: char) -> bool {
+    unicode_17::is_bidi_control(character)
+        || (!unicode_17::is_join_control(character)
+            && !unicode_17::is_variation_selector(character)
+            && (matches!(
+                character.general_category(),
+                GeneralCategory::Control | GeneralCategory::Format
+            ) || unicode_17::is_default_ignorable(character)))
 }
 
 fn emoji_tag_sequence_end(characters: &[char], start: usize) -> Option<usize> {
@@ -469,4 +552,106 @@ fn is_emoji_modifier(character: char) -> bool {
         character.emoji_status(),
         EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
     )
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn canonicalized_parts(input: &str) -> (String, bool, bool, bool) {
+    let canonicalized = canonicalize(input);
+    (
+        canonicalized.text,
+        canonicalized.whitespace_changed,
+        canonicalized.unsafe_codepoints_removed,
+        canonicalized.nfc_normalized,
+    )
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn contains_unassigned_for_test(input: &str) -> bool {
+    contains_unassigned(input)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn grapheme_prefix_for_test(input: &str, byte_budget: usize) -> String {
+    grapheme_prefix(input, byte_budget)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn single_grapheme_exceeds_for_test(text: &str, max_bytes: usize) -> bool {
+    single_grapheme_exceeds(text, max_bytes)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn canonicalized_reference_parts(input: &str) -> (String, bool, bool, bool) {
+    let whitespace = reference_fold_whitespace(input);
+    let whitespace_changed = whitespace != input;
+    let (cleaned, unsafe_codepoints_removed) = reference_remove_unsafe(&whitespace);
+    let normalized: String = cleaned.nfc().collect();
+    let nfc_normalized = normalized != cleaned;
+    (
+        normalized,
+        whitespace_changed,
+        unsafe_codepoints_removed,
+        nfc_normalized,
+    )
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn reference_fold_whitespace(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for character in input.chars() {
+        if unicode_17::is_white_space(character) {
+            pending_space = !output.is_empty();
+        } else {
+            if pending_space {
+                output.push(' ');
+                pending_space = false;
+            }
+            output.push(character);
+        }
+    }
+    output
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn reference_remove_unsafe(input: &str) -> (String, bool) {
+    let characters: Vec<char> = input.chars().collect();
+    let mut output = String::with_capacity(input.len());
+    let mut removed = false;
+    let mut index = 0;
+    while index < characters.len() {
+        if let Some(end) = emoji_tag_sequence_end(&characters, index) {
+            output.extend(characters[index..end].iter());
+            index = end;
+            continue;
+        }
+        let character = characters[index];
+        let must_remove = unicode_17::is_bidi_control(character)
+            || (!unicode_17::is_join_control(character)
+                && !unicode_17::is_variation_selector(character)
+                && (matches!(
+                    character.general_category(),
+                    GeneralCategory::Control | GeneralCategory::Format
+                ) || unicode_17::is_default_ignorable(character)));
+        if must_remove {
+            removed = true;
+        } else {
+            output.push(character);
+        }
+        index += 1;
+    }
+    (output, removed)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn grapheme_prefix_reference(input: &str, byte_budget: usize) -> String {
+    let mut end = 0;
+    for grapheme in input.graphemes(true) {
+        let candidate_end = end + grapheme.len();
+        if candidate_end > byte_budget {
+            break;
+        }
+        end = candidate_end;
+    }
+    input[..end].to_owned()
 }
