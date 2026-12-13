@@ -5,9 +5,10 @@ use axum::{
     http::{Request, Response, StatusCode, header, uri::Authority},
 };
 use std::{
+    error::Error,
     fmt,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -176,7 +177,7 @@ impl From<std::io::Error> for RunError {
 /// The production single-hop HTTPS adapter used by the host-neutral broker.
 pub struct NativeRemoteAdapter {
     clock_origin: Instant,
-    resolver: Arc<dyn DestinationResolver>,
+    client: Option<reqwest::Client>,
 }
 
 impl NativeRemoteAdapter {
@@ -192,9 +193,10 @@ impl NativeRemoteAdapter {
     where
         R: DestinationResolver + 'static,
     {
+        let resolver: Arc<dyn DestinationResolver> = Arc::new(resolver);
         Self {
             clock_origin: Instant::now(),
-            resolver: Arc::new(resolver),
+            client: shared_https_client(resolver),
         }
     }
 }
@@ -219,14 +221,17 @@ impl RemoteAdapter for NativeRemoteAdapter {
         let remaining_millis = attempt
             .deadline_millis()
             .checked_sub(self.monotonic_millis());
-        let resolver = Arc::clone(&self.resolver);
+        let client = self.client.clone();
         Box::pin(async move {
             let Some(remaining_millis) = remaining_millis.filter(|remaining| *remaining > 0) else {
                 return Err(RemoteFetchError::Timeout);
             };
+            let Some(client) = client else {
+                return Err(RemoteFetchError::Failure);
+            };
             tokio::time::timeout(
                 std::time::Duration::from_millis(remaining_millis),
-                fetch_under_deadline(resolver.as_ref(), attempt),
+                fetch_under_deadline(&client, attempt),
             )
             .await
             .unwrap_or(Err(RemoteFetchError::Timeout))
@@ -236,9 +241,11 @@ impl RemoteAdapter for NativeRemoteAdapter {
 
 /// Resolves one HTTPS authority without making any destination-policy decision.
 ///
-/// The adapter validates every returned address and pins the accepted set into Reqwest.
+/// [`NativeRemoteAdapter`] calls this from its shared client at connect time.
 pub trait DestinationResolver: Send + Sync {
-    /// Resolves `hostname` for the exact destination `port`.
+    /// Resolves `hostname` for the lookup `port`.
+    ///
+    /// The shared client passes port `0`. Returned ports of `0` let the connector apply the URL port.
     fn resolve<'a>(
         &'a self,
         hostname: &'a str,
@@ -262,21 +269,54 @@ impl DestinationResolver for SystemResolver {
     }
 }
 
-async fn fetch_under_deadline(
-    resolver: &dyn DestinationResolver,
-    attempt: RemoteAttempt,
-) -> Result<RemoteResponse, RemoteFetchError> {
-    let url = attempt.destination().clone();
-    let host = url.host_str().ok_or(RemoteFetchError::Failure)?.to_owned();
-    let port = url
-        .port_or_known_default()
-        .ok_or(RemoteFetchError::Failure)?;
-    let resolved_addresses = resolver
-        .resolve(&host, port)
-        .await
-        .map_err(|_| RemoteFetchError::Failure)?;
-    let mut addresses = Vec::with_capacity(resolved_addresses.len());
-    for address in resolved_addresses {
+struct PublicDestinationResolver {
+    inner: Arc<dyn DestinationResolver>,
+}
+
+impl reqwest::dns::Resolve for PublicDestinationResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let inner = Arc::clone(&self.inner);
+        let hostname = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = inner
+                .resolve(&hostname, 0)
+                .await
+                .map_err(|_| NameResolutionFailed)?;
+            let addresses = accepted_socket_addrs(resolved)?;
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct NameResolutionFailed;
+
+impl fmt::Display for NameResolutionFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("name resolution failed")
+    }
+}
+
+impl Error for NameResolutionFailed {}
+
+#[derive(Debug)]
+struct DestinationRejected;
+
+impl fmt::Display for DestinationRejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("destination address rejected")
+    }
+}
+
+impl Error for DestinationRejected {}
+
+fn accepted_socket_addrs(
+    resolved: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, DestinationRejected> {
+    let mut addresses = Vec::with_capacity(resolved.len());
+    for mut address in resolved {
+        // Hyper keeps a non-zero resolver port when the URL has no explicit port.
+        address.set_port(0);
         if !addresses.contains(&address) {
             addresses.push(address);
         }
@@ -288,10 +328,31 @@ async fn fetch_under_deadline(
             .iter()
             .any(|address| !is_allowed_destination(address.ip()))
     {
+        return Err(DestinationRejected);
+    }
+    Ok(addresses)
+}
+
+/// IP literals never reach `Resolve`. Hyper connects to them directly.
+fn literal_destination_rejected(host: &str) -> bool {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    literal
+        .parse::<IpAddr>()
+        .is_ok_and(|address| !is_allowed_destination(address))
+}
+
+async fn fetch_under_deadline(
+    client: &reqwest::Client,
+    attempt: RemoteAttempt,
+) -> Result<RemoteResponse, RemoteFetchError> {
+    let url = attempt.destination().clone();
+    let host = url.host_str().ok_or(RemoteFetchError::Failure)?;
+    if literal_destination_rejected(host) {
         return Err(RemoteFetchError::Failure);
     }
-
-    let client = pinned_client(&host, &addresses)?;
     let mut request = client.get(url);
     for (name, value) in outbound_request_headers() {
         request = request.header(name, value);
@@ -322,10 +383,7 @@ async fn fetch_under_deadline(
     .await
 }
 
-fn pinned_client(
-    host: &str,
-    addresses: &[SocketAddr],
-) -> Result<reqwest::Client, RemoteFetchError> {
+fn shared_https_client(resolver: Arc<dyn DestinationResolver>) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .https_only(true)
         .use_rustls_tls()
@@ -343,10 +401,9 @@ fn pinned_client(
         .http1_allow_obsolete_multiline_headers_in_responses(false)
         .http1_allow_spaces_after_header_name_in_responses(false)
         .http1_ignore_invalid_headers_in_responses(false)
-        .pool_max_idle_per_host(0)
-        .resolve_to_addrs(host, addresses)
+        .dns_resolver(Arc::new(PublicDestinationResolver { inner: resolver }))
         .build()
-        .map_err(|_| RemoteFetchError::Failure)
+        .ok()
 }
 
 pub fn build_router(application: Application<NativeRemoteAdapter>) -> Router {
@@ -468,7 +525,47 @@ fn unicode_environment_value(name: &str) -> Result<Option<String>, ConfigError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn resolver_rejects_empty_private_and_mixed_answers() {
+        assert!(accepted_socket_addrs(Vec::new()).is_err());
+        assert!(accepted_socket_addrs(vec![SocketAddr::from(([127, 0, 0, 1], 443))]).is_err());
+        assert!(
+            accepted_socket_addrs(vec![
+                SocketAddr::from(([8, 8, 8, 8], 443)),
+                SocketAddr::from(([127, 0, 0, 1], 443)),
+            ])
+            .is_err()
+        );
+        let accepted = accepted_socket_addrs(vec![
+            SocketAddr::from(([8, 8, 8, 8], 443)),
+            SocketAddr::from(([8, 8, 8, 8], 443)),
+            SocketAddr::from(([1, 1, 1, 1], 8443)),
+        ])
+        .expect("public answers");
+        let ips: Vec<_> = accepted.iter().map(SocketAddr::ip).collect();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ip_literals_that_skip_dns_keep_the_same_destination_policy() {
+        assert!(literal_destination_rejected("127.0.0.1"));
+        assert!(literal_destination_rejected("[::1]"));
+        assert!(literal_destination_rejected("10.1.2.3"));
+        assert!(literal_destination_rejected("192.168.0.1"));
+        assert!(literal_destination_rejected("[fe80::1]"));
+        assert!(!literal_destination_rejected("8.8.8.8"));
+        assert!(!literal_destination_rejected("198.18.0.1"));
+        assert!(!literal_destination_rejected("[2606:4700:4700::1111]"));
+        assert!(!literal_destination_rejected("upstream.example"));
+    }
 
     #[test]
     fn from_environment_loopback_defaults() {

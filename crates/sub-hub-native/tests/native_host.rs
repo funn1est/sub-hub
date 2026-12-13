@@ -3,7 +3,10 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use axum::{
@@ -645,7 +648,9 @@ fn console_fixture() -> ConsoleFixture {
     ConsoleFixture { path }
 }
 
-struct MixedPublicAndPrivateResolver;
+struct MixedPublicAndPrivateResolver {
+    calls: Arc<AtomicUsize>,
+}
 
 impl DestinationResolver for MixedPublicAndPrivateResolver {
     fn resolve<'a>(
@@ -653,6 +658,7 @@ impl DestinationResolver for MixedPublicAndPrivateResolver {
         _hostname: &'a str,
         port: u16,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             Ok(vec![
                 SocketAddr::from(([8, 8, 8, 8], port)),
@@ -681,8 +687,11 @@ async fn native_custom_https_port_reaches_dns_policy_instead_of_lexical_rejectio
 }
 
 async fn assert_dns_policy_bad_gateway(raw_query: &str, name: &'static str) {
+    let calls = Arc::new(AtomicUsize::new(0));
     let application = Application::new(
-        NativeRemoteAdapter::with_resolver(MixedPublicAndPrivateResolver),
+        NativeRemoteAdapter::with_resolver(MixedPublicAndPrivateResolver {
+            calls: Arc::clone(&calls),
+        }),
         SelfHosts::new(["service.example"]).expect("valid self host"),
     );
     let uri = format!("/sub?{raw_query}");
@@ -711,4 +720,8 @@ async fn assert_dns_policy_bad_gateway(raw_query: &str, name: &'static str) {
         },
     )
     .await;
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "{name} never consulted DNS"
+    );
 }
